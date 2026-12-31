@@ -1,0 +1,231 @@
+namespace bloodkit_runtime
+
+test "proto varint boundaries and malformed values" {
+    let values: Vec<u64> = [0, 127, 128, 16384, 0xffffffffffffffffu64]
+    let w = ProtoWriter.new()
+    for v in values { w.write_varint(v) }
+    let bytes = ProtoWriter.finish(move w)
+    assert bytes.len() == 17
+    let r = ProtoReader.new(bytes)
+    for v in values { assert r.read_varint() == .Some(v) }
+    assert !r.has_more()
+    let short = ProtoReader.new([128u8])
+    assert short.read_varint() is .None
+    let overflow = ProtoReader.new([255u8,255,255,255,255,255,255,255,255,2])
+    assert overflow.read_varint() is .None
+    let long = ProtoReader.new([128u8,128,128,128,128,128,128,128,128,128,0])
+    assert long.read_varint() is .None
+}
+
+test "proto skips supported unknown fields and rejects invalid lengths and tags" {
+    let bytes: Vec<u8> = [40,128,1,49,0,1,2,3,4,5,6,7,58,2,1,2,69,1,2,3,4,8,9]
+    assert decode_ping(bytes) == .Some(LkPing { timestamp: 9 })
+    let invalid: Vec<u8> = [3,4,6,7]
+    let r = ProtoReader.new(bytes)
+    for wire in invalid { assert !r.skip_field(wire) }
+    assert decode_ping([0u8]) is .None
+    assert decode_ping([49u8,0]) is .None
+    assert decode_ping([53u8,0]) is .None
+    assert decode_ping([58u8,255,255,255,255,255,255,255,255,255,1]) is .None
+    assert decode_signal_request([10u8,3,10,1]) is .None
+    assert decode_signal_request([10u8,3,10,1,255]) is .None
+    assert decode_worker_message([26u8,0]) == .Some(.UpdateWorker(LkUpdateWorkerStatus {}))
+    assert decode_worker_message([26u8,1,8]) is .None
+    assert decode_worker_message([50u8,0]) == .Some(.Unknown)
+}
+
+test "proto signed fields maps and explicit empty messages" {
+    let info = LkServerInfo { protocol: -123 }
+    assert decode_server_info(encode_server_info(info)) == .Some(info)
+    let ping = LkPing { timestamp: -9223372036854775807i64 - 1, rtt: -1 }
+    assert decode_ping(encode_ping(ping)) == .Some(ping)
+    let w = ProtoWriter.new()
+    w.write_string_map_entry(19, "α", "")
+    w.write_message_field(2, "")
+    w.write_nonempty_message_field(3, "")
+    let bytes = ProtoWriter.finish(move w)
+    let r = ProtoReader.new(bytes)
+    assert r.read_tag() == .Some((19u32, 2u8))
+    assert r.read_string_map_entry() == .Some(("α", ""))
+    assert r.read_tag() == .Some((2u32, 2u8))
+    assert r.read_bytes() == .Some([])
+    assert !r.has_more()
+}
+
+// Serialized with google.protobuf from the v1.49.0 livekit_rtc.pb.go descriptor.
+test "proto LiveKit offer and both pong wire fixtures" {
+    let offer: Vec<u8> = [10,14,10,5,111,102,102,101,114,18,3,118,61,48,24,7]
+    let pong: Vec<u8> = [162,1,6,8,150,1,16,172,2]
+    let zero: Vec<u8> = [144,1,0]
+    assert encode_signal_request(.Offer(LkSessionDescription { sdp_type: "offer", sdp: "v=0", id: 7 })) == offer
+    assert encode_signal_response(.PongResp(LkPong { last_ping_timestamp: 150, timestamp: 300 })) == pong
+    assert encode_signal_response(.Pong(0)) == zero
+    assert decode_signal_response(zero) == .Some(.Pong(0))
+}
+
+// Serialized by the installed @livekit/protocol 1.51.0.
+test "proto LiveKit leave with a reconnect action wire fixture" {
+    let leave: LkSignalResponse = .Leave(LkLeaveRequest { can_reconnect: true, reason: 6, action: 2 })
+    assert encode_signal_response(leave) == [0x42, 6, 0x08, 1, 0x10, 6, 0x18, 2]
+    assert decode_signal_response(encode_signal_response(leave)) == .Some(leave)
+}
+
+test "proto LiveKit attribute update and request response wire fixtures" {
+    let update: Vec<u8> = [122,31,26,27,10,14,108,107,46,97,103,101,110,116,46,115,116,97,116,101,18,9,108,105,115,116,101,110,105,110,103,32,7]
+    let ok: Vec<u8> = [178,1,2,8,7]
+    let denied: Vec<u8> = [178,1,8,8,7,16,2,26,2,110,111]
+    let request = LkUpdateMetadata { attributes: [("lk.agent.state", "listening")], request_id: 7 }
+    assert decode_signal_request(update) == .Some(.UpdateMetadata(request.clone()))
+    assert encode_signal_request(.UpdateMetadata(request)) == update
+    assert encode_signal_response(.RequestResponse(LkRequestResponse { request_id: 7 })) == ok
+    assert encode_signal_response(.RequestResponse(LkRequestResponse { request_id: 7, reason: LK_REQUEST_NOT_ALLOWED, message: "no" })) == denied
+}
+
+priv fn proto_participant() -> LkParticipantInfo {
+    LkParticipantInfo {
+        sid: "PA", identity: "listener", state: 2, metadata: "{}", joined_at: 1000,
+        name: "Listener", version: 3, is_publisher: true, kind: 4,
+        permission: .Some(LkParticipantPermission { can_publish: true, can_subscribe: true,
+            can_publish_data: true, can_update_metadata: true, agent: true }),
+        tracks: [LkTrackInfo { sid: "TR", track_type: 1, name: "audio", muted: true, source: 2,
+            mime_type: "audio/opus", mid: "0", stereo: true, disable_red: true, stream: "mic" }],
+    }
+}
+
+test "proto signal response variants and nested join" {
+    let responses: Vec<LkSignalResponse> = [
+        .Join(LkJoinResponse {
+            room: LkRoom { sid: "RM", name: "room", empty_timeout: 10, max_participants: 4,
+                creation_time: 6789, enabled_codecs: [LkCodec { mime: "audio/opus", fmtp_line: "stereo=1" }],
+                metadata: "{}", num_participants: 2, num_publishers: 1, departure_timeout: 15 },
+            participant: proto_participant(), other_participants: [proto_participant()],
+            server_version: "1", ice_servers: [LkIceServer { urls: ["stun:a","turn:b"], username: "u", credential: "c" }],
+            subscriber_primary: true, ping_timeout: 15, ping_interval: 5, fast_publish: true,
+            server_info: .Some(LkServerInfo { edition: 1, version: "1", protocol: 16, r#region: "us", node_id: "N" }),
+            enabled_publish_codecs: [LkCodec { mime: "audio/opus" }],
+        }),
+        .Answer(LkSessionDescription { sdp_type: "answer", sdp: "v=0" }),
+        .Offer(LkSessionDescription { sdp_type: "offer", id: 1 }),
+        .Trickle(LkTrickleRequest { candidate_init: "{}", target: 1, final_cand: true }),
+        .Update(LkParticipantUpdate { participants: [proto_participant()] }),
+        .TrackPublished(LkTrackPublishedResponse { cid: "c", track: .Some(LkTrackInfo { sid: "TR" }) }),
+        .Leave(LkLeaveRequest { reason: 2 }),
+        .Pong(123), .PongResp(LkPong { last_ping_timestamp: 2, timestamp: 4 }),
+        .RequestResponse(LkRequestResponse { request_id: 6, reason: LK_REQUEST_NOT_ALLOWED, message: "no" }),
+        .TrackSubscribed("TR_1"),
+    ]
+    for msg in responses { assert decode_signal_response(encode_signal_response(msg)) == .Some(msg.clone()) }
+}
+
+test "proto signal request variants" {
+    let requests: Vec<LkSignalRequest> = [
+        .Offer(LkSessionDescription { sdp_type: "offer", sdp: "v=0" }),
+        .Answer(LkSessionDescription { sdp_type: "answer", id: 4 }),
+        .Trickle(LkTrickleRequest { candidate_init: "{}", target: 1 }),
+        .AddTrack(LkAddTrackRequest { cid: "c", name: "t", track_type: 1, muted: true,
+            source: 2, sid: "TR", stereo: true, disable_red: true, stream: "mic" }),
+        .Leave(LkLeaveRequest { can_reconnect: true, reason: 1 }),
+        .Ping(0), .PingReq(LkPing { timestamp: 3, rtt: 2 }),
+        .UpdateMetadata(LkUpdateMetadata { metadata: "{}", name: "n", request_id: 6,
+            attributes: [("lk.agent.state", "listening"), ("gone", "")] }),
+    ]
+    for msg in requests { assert decode_signal_request(encode_signal_request(msg)) == .Some(msg.clone()) }
+}
+
+test "proto SCTP data packet preserves binary payload and repeated identities" {
+    let packet = LkDataPacket { kind: 1, sequence: 1234, participant_sid: "PA", participant_identity: "alice",
+        destination_identities: ["bob", ""], user: .Some(LkUserPacket {
+            participant_sid: "PA", participant_identity: "alice", payload: [0,255,1], topic: "voice",
+            destination_sids: ["PB"], destination_identities: ["bob","carol"],
+        }) }
+    assert decode_data_packet(encode_data_packet(packet)) == .Some(move packet)
+}
+
+test "proto Twirp rooms participants and agent dispatch" {
+    let create_room_req = LkCreateRoomReq { name: "a", empty_timeout: 1, max_participants: 4, departure_timeout: 6, metadata: "{}" }
+    assert decode_create_room_req(encode_create_room_req(create_room_req)) == .Some(move create_room_req)
+    let delete_room_req = LkDeleteRoomReq { room: "a" }
+    assert decode_delete_room_req(encode_delete_room_req(delete_room_req)) == .Some(move delete_room_req)
+    let list_rooms_resp = LkListRoomsResp { rooms: [LkRoom { name: "a" }] }
+    assert decode_list_rooms_resp(encode_list_rooms_resp(list_rooms_resp)) == .Some(move list_rooms_resp)
+    let list_participants_req = LkListParticipantsReq { room: "a" }
+    assert decode_list_participants_req(encode_list_participants_req(list_participants_req)) == .Some(move list_participants_req)
+    let list_participants_resp = LkListParticipantsResp { participants: [proto_participant()] }
+    assert decode_list_participants_resp(encode_list_participants_resp(list_participants_resp)) == .Some(move list_participants_resp)
+    let create_dispatch_req = LkCreateDispatchReq { agent_name: "agent", room: "a", metadata: "{}" }
+    assert decode_create_dispatch_req(encode_create_dispatch_req(create_dispatch_req)) == .Some(move create_dispatch_req)
+    let agent_dispatch = LkAgentDispatch { id: "d", agent_name: "agent", room: "a", metadata: "{}" }
+    assert decode_agent_dispatch(encode_agent_dispatch(agent_dispatch)) == .Some(move agent_dispatch)
+    let list_dispatch_req = LkListDispatchReq { dispatch_id: "d", room: "a" }
+    assert decode_list_dispatch_req(encode_list_dispatch_req(list_dispatch_req)) == .Some(move list_dispatch_req)
+    let list_dispatch_resp = LkListDispatchResp { agent_dispatches: [LkAgentDispatch { id: "d" }] }
+    assert decode_list_dispatch_resp(encode_list_dispatch_resp(list_dispatch_resp)) == .Some(move list_dispatch_resp)
+    let delete_dispatch_req = LkDeleteDispatchReq { dispatch_id: "d", room: "a" }
+    assert decode_delete_dispatch_req(encode_delete_dispatch_req(delete_dispatch_req)) == .Some(move delete_dispatch_req)
+}
+
+test "proto worker registration availability assignment heartbeat and termination" {
+    let workers: Vec<LkWorkerMessage> = [
+        .Register(LkRegisterWorkerReq { job_type: 1, version: "v", ping_interval: 20, agent_name: "a" }),
+        .Availability(LkAvailabilityResp { job_id: "j", available: true, participant_name: "n",
+            participant_identity: "p", participant_metadata: "{}" }),
+        .Ping(LkWorkerPing { timestamp: 100 }),
+    ]
+    for msg in workers { assert decode_worker_message(encode_worker_message(msg)) == .Some(msg.clone()) }
+    let job = LkJob { id: "j", job_type: 1, room: .Some(LkRoom { name: "a" }), metadata: "{}",
+        agent_name: "agent", dispatch_id: "d" }
+    let responses: Vec<LkServerMessage> = [
+        .Register(LkRegisterWorkerResp { worker_id: "w", server_info: .Some(LkServerInfo { protocol: 16 }) }),
+        .Availability(LkAvailabilityReq { job: job.clone(), resuming: true }),
+        .Assignment(LkJobAssignment { job: move job, url: "ws://localhost", token: "fixture" }),
+        .Pong(LkWorkerPong { last_timestamp: 100, timestamp: 200 }),
+        .Termination(LkJobTermination { job_id: "j" }),
+    ]
+    for msg in responses { assert decode_server_message(encode_server_message(msg)) == .Some(msg.clone()) }
+}
+
+test "proto last recognized oneof wins while unknown extensions are ignored" {
+    assert decode_signal_request([10u8,0,18,0]) == .Some(.Answer(LkSessionDescription {}))
+    assert decode_signal_request([10u8,0,42,0]) == .Some(.Unknown)
+    assert decode_signal_request([10u8,0,250,7,0]) == .Some(.Offer(LkSessionDescription {}))
+    assert decode_signal_response([18u8,0,74,0]) is .None
+    assert decode_worker_message([10u8,0,26,0]) == .Some(.UpdateWorker(LkUpdateWorkerStatus {}))
+    assert decode_worker_message([10u8,0,50,0]) == .Some(.Unknown)
+    assert decode_data_packet([18u8,0,26,0]) == .Some(LkDataPacket { raw_oneof_field: 3, raw_oneof_bytes: [] })
+}
+
+test "proto worker status updates, participant attributes, mid_to_track_id, and RPC passthrough" {
+    let uw = LkWorkerMessage.UpdateWorker(LkUpdateWorkerStatus { status: 1, job_count: 2 })
+    assert decode_worker_message(encode_worker_message(uw)) == .Some(uw)
+    let uj = LkWorkerMessage.UpdateJob(LkUpdateJobStatus { job_id: "AD_demo-1", status: 2, error: "" })
+    assert decode_worker_message(encode_worker_message(uj)) == .Some(uj)
+
+    let sd = LkSessionDescription {
+        sdp_type: "offer",
+        sdp: "v=0",
+        id: 3,
+        mid_to_track_id: [("1", "TR_1"), ("2", "TR_2")],
+    }
+    assert decode_session_description(encode_session_description(sd)) == .Some(sd)
+
+    let pi = LkParticipantInfo {
+        sid: "PA_2",
+        identity: "guide-1",
+        state: 2,
+        kind: 4,
+        attributes: [("humanaize.voice", "on")],
+    }
+    assert decode_participant_info(encode_participant_info(pi)) == .Some(pi)
+
+    let rpc_dp = LkDataPacket {
+        kind: 0,
+        participant_identity: "guide-1",
+        destination_identities: ["visitor-1"],
+        sequence: 7,
+        participant_sid: "PA_2",
+        user: .None,
+        raw_oneof_field: 10,
+        raw_oneof_bytes: [10u8, 3, 114, 112, 99],
+    }
+    assert decode_data_packet(encode_data_packet(rpc_dp)) == .Some(rpc_dp)
+}

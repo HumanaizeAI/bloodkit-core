@@ -1,0 +1,25 @@
+namespace bloodkit_runtime
+
+test "proxy ICE-lite is signaled at session level to subscribers and publishers only in passive mode" {
+    let desc = "a=ice-ufrag:peer\r\na=ice-pwd:abcdefghijklmnopqrstuvwxyz\r\n"
+    let lite = "a=ice-lite\r\n${desc}"
+    let incoming = "v=0\r\na=ice-ufrag:other\r\na=ice-pwd:abcdef012345678901234567\r\na=setup:actpass\r\na=fingerprint:sha-256 AA:BB\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:0\r\na=rtpmap:111 opus/48000/2\r\n"
+    let .Some(offer) = parse_sdp_audio_offer(incoming) else { assert false; return }
+    let send = build_sdp_answer_for_offer(offer, lite, "AA:BB", [], "192.0.2.1", 45001u16, 1)
+    let receive = build_subscriber_sdp_offer(lite, "AA:BB", [], "192.0.2.1", 45001u16, [], 1)
+    assert send.contains("t=0 0\r\na=ice-lite\r\n")
+    assert receive.contains("t=0 0\r\na=ice-lite\r\n")
+    assert receive.contains("192.0.2.1 45001 typ host tcptype passive")
+    let full = build_subscriber_sdp_offer(desc, "AA:BB", [], "127.0.0.1", 45001u16, [], 1)
+    assert !full.contains("a=ice-lite")
+}
+
+test "data channel limits match the native receive queue on both peer connections" {
+    let ice = "a=ice-ufrag:peer\r\na=ice-pwd:abcdefghijklmnopqrstuvwxyz\r\n"
+    let raw = "v=0\r\na=ice-ufrag:other\r\na=ice-pwd:abcdef012345678901234567\r\na=setup:actpass\r\na=fingerprint:sha-256 AA:BB\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:0\r\na=rtpmap:111 opus/48000/2\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=mid:1\r\na=sctp-port:5000\r\n"
+    let .Some(offer) = parse_sdp_audio_offer(raw) else { assert false; return }
+    let send = build_sdp_answer_for_offer(offer, ice, "AA:BB", [], "192.0.2.1", 45001u16, 1)
+    let receive = build_subscriber_sdp_offer(ice, "AA:BB", [], "192.0.2.1", 45001u16, [], 1)
+    assert send.contains("a=max-message-size:16384\r\n")
+    assert receive.contains("a=max-message-size:16384\r\n")
+}

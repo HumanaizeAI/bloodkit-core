@@ -1,0 +1,493 @@
+// Real OpenSSL DTLS 1.2 + RFC 5764 DTLS-SRTP + Cisco libsrtp2 + libjuice ICE tests.
+namespace bloodkit_runtime
+
+fn build_red_payload_with_two_prev(prev2: [u8], prev1: [u8], primary: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let .Some(h2) = bloodkit.red_header(111u8, 1920u16, prev2.len().to_u16()) else {
+        return std.bytes.Bytes.into_vec(move out)
+    }
+    let .Some(h1) = bloodkit.red_header(111u8, 960u16, prev1.len().to_u16()) else {
+        return std.bytes.Bytes.into_vec(move out)
+    }
+    out.push_bytes(h2)
+    out.push_bytes(h1)
+    out.push_byte(111u8)
+    out.push_bytes(prev2)
+    out.push_bytes(prev1)
+    out.push_bytes(primary)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "WebRTC DTLS 1.2 + libsrtp2 + BloodKit RED loss recovery end-to-end" {
+    provide { NativeWebRtc } {
+        let .Some(pub_client) = webrtc_create_mem(true) else { assert false; return }
+        let .Some(sfu_in) = webrtc_create_mem(false) else { assert false; return }
+        let .Some(sfu_out) = webrtc_create_mem(false) else { assert false; return }
+        let .Some(sub_client) = webrtc_create_mem(true) else { assert false; return }
+
+        let .Some(fp_pub) = pub_client.local_fingerprint() else { assert false; return }
+        let .Some(fp_sfu_in) = sfu_in.local_fingerprint() else { assert false; return }
+        let .Some(fp_sfu_out) = sfu_out.local_fingerprint() else { assert false; return }
+        let .Some(fp_sub) = sub_client.local_fingerprint() else { assert false; return }
+
+        // Negotiate SDP audio offers/answers with Opus + RED + playout-delay extmap 5
+        let offer_sdp = "v=0\r\na=ice-ufrag:pubu\r\na=ice-pwd:pubpassword1234567890\r\na=setup:actpass\r\na=fingerprint:sha-256 ${fp_pub}\r\na=rtpmap:63 red/48000/2\r\na=rtpmap:111 opus/48000/2\r\na=extmap:5 http://www.webrtc.org/experiments/rtp-hdrext/playout-delay\r\n"
+        let .Some(parsed) = parse_sdp_audio_offer(offer_sdp) else { assert false; return }
+        assert parsed.supports_red && parsed.supports_opus && parsed.playout_delay_ext_id == 5
+        let answer_sdp = build_sdp_audio_answer("a=ice-ufrag:sfuu\r\na=ice-pwd:sfupassword1234567890\r\n", fp_sfu_in, true, 5u8)
+        assert answer_sdp.contains(fp_sfu_in) && answer_sdp.contains("a=rtpmap:63 red/48000/2")
+
+        assert pub_client.set_remote_fingerprint(fp_sfu_in)
+        assert sfu_in.set_remote_fingerprint(parsed.fingerprint_sha256)
+        assert sfu_out.set_remote_fingerprint(fp_sub)
+        assert sub_client.set_remote_fingerprint(fp_sfu_out)
+
+        // Complete two real OpenSSL DTLS 1.2 + RFC 5764 SRTP handshakes
+        assert drive_mem_dtls_handshake(pub_client, sfu_in)
+        assert drive_mem_dtls_handshake(sub_client, sfu_out)
+
+        let st_in = sfu_in.stats()
+        assert st_in.dtls_ready && st_in.fp_verified
+
+        // Wire BloodKit SFU forwarder: RED publisher -> Opus subscriber
+        let fwd = ForwarderRegistry.new()
+        fwd.subscribe("tenant-a", "room-1", SubscriberTrack {
+            subscriber_id: "sub-1",
+            codec: .Opus,
+            playout_ext_id: 5u8,
+            out_seq: 0u16,
+        })
+
+        // Send seq 65535, drop 0 & 1, send seq 2 carrying redundant blocks for 0 & 1
+        let f0: [u8; 3] = [0xf8, 0xff, 0xfe]
+        let f1: [u8; 3] = [0xf8, 0xff, 0xfd]
+        let f2: [u8; 3] = [0xf8, 0xff, 0xfc]
+        let f3: [u8; 3] = [0xf8, 0xff, 0xfb]
+
+        let p_first = RtpFrame {
+            payload_type: 63u8, sequence_number: 65535u16, timestamp: 960u32, ssrc: 0x11223344u32,
+            marker: false, codec: .Red,
+            payload: [111u8, 0xf8, 0xff, 0xfe],
+            playout_delay_min_ms: .Some(20u16), playout_delay_max_ms: .Some(200u16),
+        }
+        let p_recover = RtpFrame {
+            payload_type: 63u8, sequence_number: 2u16, timestamp: 3840u32, ssrc: 0x11223344u32,
+            marker: false, codec: .Red,
+            payload: build_red_payload_with_two_prev(f1, f2, f3),
+            playout_delay_min_ms: .Some(20u16), playout_delay_max_ms: .Some(200u16),
+        }
+
+        let delivered_count = 0u64
+        let frames: Vec<RtpFrame> = [p_first, p_recover]
+        for frame in frames {
+            let .Some(wire_rtp) = marshal_rtp(frame, 5u8) else { assert false; return }
+            let .Some(enc_len) = pub_client.send_rtp(wire_rtp.view_of()) else { assert false; return }
+            assert enc_len > wire_rtp.len() // libsrtp2 appended auth tag
+            let .Some(srtp_pkt) = pub_client.pop_outbound() else { assert false; return }
+            assert sfu_in.feed_datagram(srtp_pkt.view_of())
+            let .Some(plain_in) = sfu_in.recv_rtp() else { assert false; return }
+            let .Some(parsed_in) = parse_rtp_with_ext_id(plain_in.view_of(), 5u8) else { assert false; return }
+
+            let outs = fwd.forward_rtp("tenant-a", "room-1", "pub-1", parsed_in)
+            for d in outs {
+                let .Some(out_rtp) = marshal_rtp(d.frame, 5u8) else { assert false; return }
+                let .Some(_) = sfu_out.send_rtp(out_rtp.view_of()) else { assert false; return }
+                let .Some(out_srtp) = sfu_out.pop_outbound() else { assert false; return }
+                assert sub_client.feed_datagram(out_srtp.view_of())
+                let .Some(sub_plain) = sub_client.recv_rtp() else { assert false; return }
+                let .Some(sub_frame) = parse_rtp_with_ext_id(sub_plain.view_of(), 5u8) else { assert false; return }
+                assert sub_frame.payload_type == 111u8 && sub_frame.payload.len() == 3
+                if delivered_count == 0 {
+                    assert sub_frame.payload[2] == f0[2]
+                } else if delivered_count == 1 {
+                    assert sub_frame.payload[2] == f1[2] && sub_frame.sequence_number == 0u16
+                } else if delivered_count == 2 {
+                    assert sub_frame.payload[2] == f2[2] && sub_frame.sequence_number == 1u16
+                } else if delivered_count == 3 {
+                    assert sub_frame.payload[2] == f3[2] && sub_frame.sequence_number == 2u16
+                }
+                delivered_count += 1
+            }
+        }
+
+        assert delivered_count == 4
+        let fstats = fwd.stats()
+        assert fstats.red_recovered_blocks == 2 && fstats.red_history_ops == 2
+        let sub_stats = sub_client.stats()
+        assert sub_stats.srtp_unprotected == 4 && sub_stats.fp_verified
+
+        pub_client.close()
+        sfu_in.close()
+        sfu_out.close()
+        sub_client.close()
+    }
+}
+
+test "WebRTC DTLS-SRTP rejects mismatched SHA-256 certificate fingerprint" {
+    provide { NativeWebRtc } {
+        let .Some(c) = webrtc_create_mem(true) else { assert false; return }
+        let .Some(s) = webrtc_create_mem(false) else { assert false; return }
+        let .Some(fp_c) = c.local_fingerprint() else { assert false; return }
+        let wrong_fp = "00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF"
+        assert c.set_remote_fingerprint(wrong_fp)
+        assert s.set_remote_fingerprint(fp_c)
+        assert !drive_mem_dtls_handshake(c, s)
+        assert !c.stats().dtls_ready
+        c.close()
+        s.close()
+    }
+}
+
+test "WebRTC real libjuice ICE UDP + OpenSSL DTLS 1.2 + libsrtp2 loopback" {
+    provide { NativeWebRtc, NativeNet } {
+        let .Some(a) = webrtc_create_ice(true, "127.0.0.1", "", 0u16) else { assert false; return }
+        let .Some(b) = webrtc_create_ice(false, "127.0.0.1", "", 0u16) else { assert false; return }
+        let .Some(fp_a) = a.local_fingerprint() else { assert false; return }
+        let .Some(fp_b) = b.local_fingerprint() else { assert false; return }
+        assert a.set_remote_fingerprint(fp_b)
+        assert b.set_remote_fingerprint(fp_a)
+
+        let .Some(sdp_a) = a.ice_local_sdp() else { assert false; return }
+        let .Some(sdp_b) = b.ice_local_sdp() else { assert false; return }
+        assert a.ice_set_remote_sdp(sdp_b)
+        assert b.ice_set_remote_sdp(sdp_a)
+        assert a.ice_gather()
+        assert b.ice_gather()
+
+        // Pump candidates & handshake over real loopback UDP sockets with bounded wall-clock deadline.
+        let deadline = NativeNet.now_ms() + 5000u64
+        let done_sent = false
+        let ready = false
+        while NativeNet.now_ms() < deadline {
+            while true {
+                match a.ice_pop_local_candidate() {
+                    .Some(ca) => { let _ = b.ice_add_remote_candidate(ca) },
+                    .None => { break },
+                }
+            }
+            while true {
+                match b.ice_pop_local_candidate() {
+                    .Some(cb) => { let _ = a.ice_add_remote_candidate(cb) },
+                    .None => { break },
+                }
+            }
+            if !done_sent && a.ice_state() >= 2 && b.ice_state() >= 2 {
+                let _ = a.ice_remote_gathering_done()
+                let _ = b.ice_remote_gathering_done()
+                done_sent = true
+            }
+            if a.ice_state() >= 3 && b.ice_state() >= 3 {
+                let sa = a.dtls_step()
+                let sb = b.dtls_step()
+                if sa == 2 && sb == 2 {
+                    ready = true
+                    break
+                }
+            }
+        }
+        assert ready
+        assert a.stats().fp_verified && b.stats().fp_verified
+
+        // Send a real SRTP-encrypted RTP packet over the live libjuice UDP socket!
+        let rtp_pkt = RtpFrame {
+            payload_type: 111u8, sequence_number: 42u16, timestamp: 1920u32, ssrc: 0xAABBCCDDu32,
+            marker: true, codec: .Opus, payload: [0xf8u8, 0xffu8, 0xfeu8],
+            playout_delay_min_ms: .None, playout_delay_max_ms: .None,
+        }
+        let .Some(wire) = marshal_rtp(rtp_pkt, 0u8) else { assert false; return }
+        let .Some(n_enc) = a.send_rtp(wire.view_of()) else { assert false; return }
+        assert n_enc > wire.len()
+
+        let recv_deadline = NativeNet.now_ms() + 3000u64
+        let got_rtp = false
+        while NativeNet.now_ms() < recv_deadline {
+            match b.recv_rtp() {
+                .Some(plain) => {
+                    let .Some(dec) = parse_rtp(plain.view_of()) else { assert false; return }
+                    assert dec.sequence_number == 42u16 && dec.ssrc == 0xAABBCCDDu32
+                    assert dec.payload.len() == 3 && dec.payload[0] == 0xf8u8 && dec.payload[2] == 0xfeu8
+                    got_rtp = true
+                    break
+                },
+                .None => {},
+            }
+        }
+        assert got_rtp
+        assert a.stats().srtp_protected == 1 && b.stats().srtp_unprotected == 1
+
+        a.close()
+        b.close()
+    }
+}
+
+test "WebRTC libusrsctp DataChannel (_reliable and _lossy) + libsrtp2 SRTCP over OpenSSL DTLS 1.2" {
+    provide { NativeWebRtc, NativeNet } {
+        let .Some(a) = webrtc_create_ice(true, "127.0.0.1", "", 0u16) else { assert false; return }
+        let .Some(b) = webrtc_create_ice(false, "127.0.0.1", "", 0u16) else { assert false; return }
+        assert a.enable_sctp(5000u16, 5000u16)
+        assert b.enable_sctp(5000u16, 5000u16)
+        assert a.open_datachannel("_reliable", true)
+        assert a.open_datachannel("_lossy", false)
+
+        let .Some(fp_a) = a.local_fingerprint() else { assert false; return }
+        let .Some(fp_b) = b.local_fingerprint() else { assert false; return }
+        assert a.set_remote_fingerprint(fp_b)
+        assert b.set_remote_fingerprint(fp_a)
+        let .Some(sdp_a) = a.ice_local_sdp() else { assert false; return }
+        let .Some(sdp_b) = b.ice_local_sdp() else { assert false; return }
+        assert a.ice_set_remote_sdp(sdp_b)
+        assert b.ice_set_remote_sdp(sdp_a)
+        assert a.ice_gather()
+        assert b.ice_gather()
+
+        let deadline = NativeNet.now_ms() + 6000u64
+        let done_sent = false
+        let dc_ready = false
+        while NativeNet.now_ms() < deadline {
+            while true {
+                match a.ice_pop_local_candidate() {
+                    .Some(ca) => { let _ = b.ice_add_remote_candidate(ca) },
+                    .None => { break },
+                }
+            }
+            while true {
+                match b.ice_pop_local_candidate() {
+                    .Some(cb) => { let _ = a.ice_add_remote_candidate(cb) },
+                    .None => { break },
+                }
+            }
+            if !done_sent && a.ice_state() >= 2 && b.ice_state() >= 2 {
+                let _ = a.ice_remote_gathering_done()
+                let _ = b.ice_remote_gathering_done()
+                done_sent = true
+            }
+            if a.ice_state() >= 3 && b.ice_state() >= 3 {
+                let _ = a.dtls_step()
+                let _ = b.dtls_step()
+                let _ = a.poll_transport()
+                let _ = b.poll_transport()
+                if (a.dc_state() & 3) == 3 && (b.dc_state() & 3) == 3 {
+                    dc_ready = true
+                    break
+                }
+            }
+        }
+        assert dc_ready
+
+        // Exchange binary messages over _reliable DataChannel in both directions
+        // A later message must not pass one queued before the channel opened.
+        let queued: Vec<PendingDcMsg> = []
+        assert deliver_data(mut queued, .None, [1u8], true)
+        assert deliver_data(mut queued, .Some(a), [2u8], true)
+        assert queued.len() == 2
+        flush_data(mut queued, a)
+        assert queued.is_empty()
+        let expected = 1u8
+        let limit = NativeNet.now_ms() + 3000u64
+        while expected <= 2u8 && NativeNet.now_ms() < limit {
+            let _ = a.poll_transport()
+            let _ = b.poll_transport()
+            if b.recv_dc() is .Some((payload, rel)) {
+                assert rel && payload.len() == 1 && payload[0] == expected
+                expected += 1u8
+            }
+        }
+        assert expected == 3u8
+
+        let msg_ab = b"bloodkit-sctp-reliable-hello"
+        assert a.send_dc(msg_ab, true).is_some()
+        let got_ab = false
+        let d2 = NativeNet.now_ms() + 3000u64
+        while NativeNet.now_ms() < d2 {
+            let _ = a.poll_transport()
+            let _ = b.poll_transport()
+            if b.recv_dc() is .Some((payload, rel)) {
+                assert rel && payload.len() == msg_ab.len() && payload[0] == 98u8
+                got_ab = true
+                break
+            }
+        }
+        assert got_ab
+
+        let msg_ba = b"bloodkit-sctp-reliable-ack"
+        assert b.send_dc(msg_ba, true).is_some()
+        let got_ba = false
+        let d3 = NativeNet.now_ms() + 3000u64
+        while NativeNet.now_ms() < d3 {
+            let _ = a.poll_transport()
+            let _ = b.poll_transport()
+            if a.recv_dc() is .Some((payload, rel)) {
+                assert rel && payload.len() == msg_ba.len() && payload[0] == 98u8
+                got_ba = true
+                break
+            }
+        }
+        assert got_ba
+
+        // Exchange real SRTCP-protected RTCP RR+NACK packet over libsrtp2
+        let tracker = RtcpTracker.new(0x11223344u32)
+        let missing = tracker.observe_rtp(0x55667788u32, 10u16)
+        assert missing.is_empty()
+        let missing2 = tracker.observe_rtp(0x55667788u32, 12u16)
+        assert missing2.len() == 1 && missing2[0] == 11u16
+        let rtcp_wire = tracker.build_rr_and_nack(0x55667788u32, missing2)
+        assert a.send_rtcp(rtcp_wire.view_of()).is_some()
+
+        let got_rtcp = false
+        let d4 = NativeNet.now_ms() + 3000u64
+        while NativeNet.now_ms() < d4 {
+            if b.recv_rtcp() is .Some(plain_rtcp) {
+                let .Some(pkts) = parse_rtcp_compound(plain_rtcp.view_of()) else { assert false; return }
+                assert pkts.len() == 2
+                got_rtcp = true
+                break
+            }
+        }
+        assert got_rtcp
+        assert a.stats().srtcp_protected == 1 && b.stats().srtcp_unprotected == 1
+        assert a.stats().dc_sent >= 1 && b.stats().dc_received >= 1
+
+        a.close()
+        b.close()
+    }
+}
+
+test "WebRTC passive ICE-TCP RFC 6544 + RFC 4571 STUN Binding HMAC-SHA1 and DTLS-SRTP" {
+    provide { NativeWebRtc, NativeNet, NativeCrypto } {
+        let .Some(srv) = webrtc_create_ice(false, "127.0.0.1", "", 0u16) else { assert false; return }
+        let .Some(cli) = webrtc_create_mem(true) else { assert false; return }
+        let tcp_port = srv.enable_ice_tcp("127.0.0.1", 0u16)
+        assert tcp_port > 0
+
+        let .Some(fp_s) = srv.local_fingerprint() else { assert false; return }
+        let .Some(fp_c) = cli.local_fingerprint() else { assert false; return }
+        assert srv.set_remote_fingerprint(fp_c)
+        assert cli.set_remote_fingerprint(fp_s)
+
+        // An unsigned Binding request must not claim the socket.
+        let .Some(bad) = net_connect_ipv4("127.0.0.1", tcp_port) else { assert false; return }
+        let unsigned = std.bytes.Bytes.new()
+        unsigned.push_u16_be(20u16)
+        unsigned.push_u16_be(1u16)
+        unsigned.push_u16_be(0u16)
+        unsigned.push_u32_be(0x2112A442u32)
+        unsigned.push_str("transaction1")
+        assert NativeNet.write_all(bad, unsigned.view_of()) == 1
+        assert NativeNet.set_nonblock(bad) == 1
+        let rejected = false
+        let reject_deadline = NativeNet.now_ms() + 3000u64
+        let scratch: [u8; 128] = [0u8; 128]
+        while NativeNet.now_ms() < reject_deadline {
+            let _ = srv.poll_transport()
+            assert !srv.ice_tcp_active()
+            let nr = NativeNet.try_read(bad, mut scratch)
+            if nr == 0 { rejected = true; break }
+            assert nr == -1
+        }
+        assert rejected
+        NativeNet.close(bad)
+
+        // Build a separate client's short-term credential check over the actual SDP.
+        let .Some(desc) = srv.ice_local_sdp() else { assert false; return }
+        let (ufrag, pwd) = extract_ice_ufrag_pwd(desc)
+        let username = std.bytes.of_str("${ufrag}:test")
+        let attrs = std.bytes.Bytes.new()
+        attrs.push_u16_be(6u16)
+        attrs.push_u16_be(username.len().to_u16())
+        attrs.push_bytes(username.view_of())
+        while attrs.len() % 4 != 0 { attrs.push_byte(0u8) }
+
+        let req = std.bytes.Bytes.new()
+        req.push_u16_be(1u16)
+        req.push_u16_be((attrs.len() + 24).to_u16())
+        req.push_u32_be(0x2112A442u32)
+        req.push_str("transaction2")
+        req.push_bytes(attrs.view_of())
+
+        // RFC 2104 with the short libjuice password and OpenSSL SHA-1.
+        let key = std.bytes.of_str(pwd)
+        assert key.len() > 0 && key.len() <= 64
+        let inner = std.bytes.Bytes.new()
+        let outer = std.bytes.Bytes.new()
+        let k = 0u64
+        while k < 64 {
+            let b = if k < key.len() { key[k] } else { 0u8 }
+            inner.push_byte(b ^ 0x36u8)
+            outer.push_byte(b ^ 0x5cu8)
+            k += 1
+        }
+        inner.push_bytes(req.view_of())
+        let .Some(hash) = sha1_20(inner.view_of()) else { assert false; return }
+        outer.push_bytes(hash)
+        let .Some(mac) = sha1_20(outer.view_of()) else { assert false; return }
+        req.push_u16_be(8u16)
+        req.push_u16_be(20u16)
+        req.push_bytes(mac)
+        let stun_req = std.bytes.Bytes.new()
+        stun_req.push_u16_be(req.len().to_u16())
+        stun_req.push_bytes(req.view_of())
+        let .Some(fd) = net_connect_ipv4("127.0.0.1", tcp_port) else { assert false; return }
+        assert NativeNet.write_all(fd, stun_req.view_of()) == 1
+
+        let deadline = NativeNet.now_ms() + 3000u64
+        // TCP can split the two-byte length prefix from the response.
+        let resp = std.bytes.Bytes.new()
+        while NativeNet.now_ms() < deadline && resp.len() < 66 {
+            let _ = srv.poll_transport()
+            if net_read_chunk(fd, 20) is .Some(chunk) { resp.push_bytes(chunk.view_of()) }
+        }
+        assert resp.len() == 66 && resp.byte(0) == 0u8 && resp.byte(1) == 64u8
+        assert resp.byte(2) == 0x01u8 && resp.byte(3) == 0x01u8
+        assert resp.byte(6) == 0x21u8 && resp.byte(7) == 0x12u8 && resp.byte(8) == 0xA4u8 && resp.byte(9) == 0x42u8
+        assert srv.ice_tcp_active()
+
+        // Drive full OpenSSL DTLS 1.2 + SRTP handshake over the live RFC 4571 passive ICE-TCP socket!
+        assert NativeNet.set_nonblock(fd) == 1
+        let rx_buf = std.bytes.Bytes.new()
+        let h_deadline = NativeNet.now_ms() + 4000u64
+        let ready = false
+        while NativeNet.now_ms() < h_deadline {
+            let _ = cli.dtls_step()
+            while true {
+                match cli.pop_outbound() {
+                    .Some(dg) => {
+                        let framed = std.bytes.Bytes.with_capacity(2 + dg.len())
+                        framed.push_u16_be(dg.len().to_u16())
+                        framed.push_bytes(dg.view_of())
+                        let _ = NativeNet.write_all(fd, framed.view_of())
+                    },
+                    .None => { break },
+                }
+            }
+            let _ = srv.poll_transport()
+            let _ = srv.dtls_step()
+            let tmp: [u8; 8192] = [0u8; 8192]
+            let nr = NativeNet.try_read(fd, mut tmp)
+            if nr > 0 {
+                rx_buf.push_bytes(tmp[..nr.to_u64()])
+            }
+            let raw = rx_buf.view_of()
+            let pos = 0u64
+            while raw.len() - pos >= 2 {
+                let flen = ((raw[pos].to_u64() << 8) | raw[pos + 1].to_u64())
+                if raw.len() - pos < 2 + flen { break }
+                let _ = cli.feed_datagram(raw[pos + 2..pos + 2 + flen])
+                pos += 2 + flen
+            }
+            if pos > 0 {
+                let rem = std.bytes.Bytes.new()
+                if pos < raw.len() { rem.push_bytes(raw[pos..]) }
+                rx_buf = rem
+            }
+            if cli.dtls_step() == 2 && srv.dtls_step() == 2 {
+                ready = true
+                break
+            }
+        }
+        assert ready && srv.stats().fp_verified && cli.stats().fp_verified
+
+        NativeNet.close(fd)
+        cli.close()
+        srv.close()
+    }
+}

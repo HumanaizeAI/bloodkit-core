@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 720 196" width="720" height="196" role="img" aria-labelledby="title">
+  <title id="title">BloodKit</title>
+  <defs>
+    <linearGradient id="face" x2="0.85" y2="1">
+      <stop stop-color="#ff7959"/>
+      <stop offset=".5" stop-color="#ff344b"/>
+      <stop offset="1" stop-color="#d70042"/>
+    </linearGradient>
+    <g id="packet">
+      <path fill="#a30035" d="M-80 0v12q0 5 8 9l64 32q8 4 16 0l64-32q8-4 8-9V0Z"/>
+      <path fill="#df113d" d="M-80 0v12q0 5 8 9l64 32q4 2 8 2V0Z"/>
+      <path fill="url(#face)" d="M-72-7-9-39q9-4 18 0L72-7q16 7 0 15L9 40q-9 4-18 0L-72 8q-16-8 0-15Z"/>
+      <path fill="none" stroke="#ff9b8a" stroke-width="3" stroke-linecap="round" d="m-65 18 4 2m6 3 4 2"/>
+    </g>
+  </defs>
+  <g transform="translate(100 61)">
+    <use xlink:href="#packet" y="52"/>
+    <use xlink:href="#packet" y="26"/>
+    <use xlink:href="#packet"/>
+    <path d="M-46 1h20l9-13 13 30L10-20l10 21h24" fill="none" stroke="white" stroke-width="7" stroke-linejoin="round" stroke-linecap="round"/>
+  </g>
+  <g fill="none" stroke="#f5f4fa" stroke-width="16" stroke-linejoin="round">
+    <path d="M226 138V58h32c29 0 29 38 0 38h-32 35c32 0 32 42 0 42Z"/>
+    <path d="M309 48v98"/>
+    <circle cx="359" cy="111" r="26"/>
+    <circle cx="432" cy="111" r="26"/>
+    <circle cx="505" cy="111" r="26"/>
+    <path d="M531 48v98M563 50v96m2-40 54-51m-35 34 38 53M645 77v69M678 60v61q0 19 23 16m-40-52h40"/>
+  </g>
+  <circle cx="645" cy="56" r="10" fill="#fa304a"/>
+</svg>

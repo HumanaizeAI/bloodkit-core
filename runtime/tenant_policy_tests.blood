@@ -1,0 +1,1125 @@
+// Offline regression tests for application authorization: who may call each route,
+// join, publish, subscribe, or receive a dispatch. The policy clock is injected and
+// credentials are synthetic. Sockets are loopback pairs that carry signaling only.
+namespace bloodkit_runtime
+
+priv fn policy_now_ms() -> u64 { 1_700_000_000_000u64 }
+
+priv fn policy_tenant(id: str) -> TenantConfig {
+    TenantConfig {
+        tenant_id: id.clone(), api_key: "policy-key-$id",
+        api_secret: "policy-fixture-secret-32-bytes-min-$id", agent_name: "guide", max_rooms: 8,
+    }
+}
+
+priv fn policy_host() -> Option<BloodKitHost> {
+    let tenants: Vec<HostTenantJson> = []
+    for id in ["north", "south"] {
+        let t = policy_tenant(id)
+        tenants.push(HostTenantJson {
+            tenant_id: t.tenant_id, api_key: t.api_key, api_secret: t.api_secret,
+            agent_name: t.agent_name, max_rooms: t.max_rooms,
+        })
+    }
+    BloodKitHost.from_config(HostConfigJson {
+        bind_host: "127.0.0.1", http_port: 0u16, metrics_user: "monitor",
+        metrics_pass: "policy-metrics-password", node_ip: "127.0.0.1", tenants: tenants,
+    })
+}
+
+priv fn policy_no_grants() -> VideoGrant {
+    VideoGrant {
+        room_join: false, room_create: false, room_list: false, room_admin: false, room: "",
+        can_publish: false, can_subscribe: false, can_publish_data: false,
+        can_update_own_metadata: false, agent: false,
+    }
+}
+
+priv fn policy_claims(tenant: str, identity: str, grant: VideoGrant) -> AuthClaims {
+    let now_s = policy_now_ms() / 1000
+    AuthClaims {
+        tenant_id: tenant.clone(), api_key: "policy-key-$tenant", identity: identity.clone(),
+        name: identity.clone(), exp: now_s + 60, nbf: now_s - 60, grant: grant.clone(),
+        voice_attr: .None,
+    }
+}
+
+priv fn policy_visitor(tenant: str, identity: str, room: str) -> AuthClaims {
+    let grant = policy_no_grants()
+    grant.room_join = true
+    grant.room = room.clone()
+    grant.can_publish = true
+    grant.can_subscribe = true
+    grant.can_publish_data = true
+    policy_claims(tenant, identity, grant)
+}
+
+// Official server SDKs mint room admin for exactly one room.
+priv fn policy_admin(tenant: str, room: str) -> AuthClaims {
+    let grant = policy_no_grants()
+    grant.room_admin = true
+    grant.room = room.clone()
+    policy_claims(tenant, "operator", grant)
+}
+
+// They mint room creation, deletion and listing without a room.
+priv fn policy_manager(tenant: str) -> AuthClaims {
+    let grant = policy_no_grants()
+    grant.room_create = true
+    grant.room_list = true
+    policy_claims(tenant, "operator", grant)
+}
+
+priv fn policy_token(claims: AuthClaims) -> str needs { NativeCrypto } {
+    match sign_hs256_jwt(policy_tenant(claims.tenant_id), claims) {
+        .Some(token) => token,
+        .None => "",
+    }
+}
+
+// The full response text, or "101" when the request may upgrade to a WebSocket.
+priv fn policy_call(mut host: BloodKitHost, method: str, path: str, token: str, body: str) -> str needs { NativeCrypto } {
+    let headers: Map<str, str> = Map.new()
+    headers.insert("content-type", "application/json")
+    headers.insert("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+    if !token.is_empty() { headers.insert("authorization", "Bearer $token") }
+    let request = HttpRequest {
+        method: method.clone(), path: path.clone(), query: "", headers: headers,
+        body: std.bytes.of_str(body),
+    }
+    match host.handle_http(request, policy_now_ms()) {
+        .Response { bytes } => match body_as_str(bytes.view_of()) {
+            .Some(text) => text,
+            .None => "",
+        },
+        .WsUpgrade { response_bytes: _, claims: _, is_agent: _, proto_mode: _ } => "101",
+    }
+}
+
+priv fn policy_status(response: str, code: str) -> bool { response.starts_with("HTTP/1.1 $code ") }
+
+priv fn policy_dispatch_body(room: str) -> str {
+    let metadata = r#"{"agentIdentity":"bot","participantIdentity":"guest"}"#
+    "{\"room\":${std.json.encode(room)},\"agentName\":\"guide\",\"metadata\":${std.json.encode(metadata)}}"
+}
+
+priv fn policy_make_room(mut host: BloodKitHost, tenant: str, room: str) -> bool {
+    host.rooms.create_room(tenant, room, default_room_limits(), policy_now_ms())
+}
+
+priv fn policy_daemon() -> Option<BloodKitDaemon> needs { NativeNet } {
+    let .Some(host) = policy_host() else { return .None }
+    let .Some((listen_fd, port)) = net_listen_ipv4("127.0.0.1", 0u16) else { return .None }
+    .Some(BloodKitDaemon.new(host, listen_fd, port))
+}
+
+// Accept through the daemon, then mark the connection as already upgraded for these
+// claims. Returns the client end. The step reads the wall clock, so create any empty
+// room afterwards: rooms carry the injected time and would otherwise time out.
+priv fn policy_attach(mut d: BloodKitDaemon, claims: AuthClaims, phase: ConnPhase) -> i32 needs { NativeCrypto, NativeWebRtc, NativeNet } {
+    let before = d.conns.len()
+    let .Some(client) = net_connect_ipv4("127.0.0.1", d.bound_port) else { return -1 }
+    d.step(2000)
+    assert d.conns.len() == before + 1
+    d.conns[before].phase = phase
+    d.conns[before].claims = .Some(claims.clone())
+    d.conns[before].participant_sid = "PA_policy_$before"
+    d.conns[before].tenant_id = claims.tenant_id.clone()
+    d.conns[before].room_name = claims.grant.room.clone()
+    d.conns[before].identity = claims.identity.clone()
+    d.conns[before].proto_mode = phase == .RtcWs
+    d.conns[before].agent_registered = phase == .AgentWs
+    d.conns[before].agent_name = "guide"
+    client
+}
+
+priv fn policy_join(mut d: BloodKitDaemon, claims: AuthClaims) -> i32 needs { NativeCrypto, NativeWebRtc, NativeNet } {
+    let client = policy_attach(mut d, claims, .RtcWs)
+    if client >= 0 { init_rtc_proto_session(mut d, d.conns.len() - 1, policy_now_ms()) }
+    client
+}
+
+priv fn policy_add_track(mut d: BloodKitDaemon, idx: u64) needs { NativeWebRtc, NativeNet } {
+    let wire = encode_signal_request(.AddTrack(LkAddTrackRequest { cid: "mic", name: "mic", source: 2u32 }))
+    handle_rtc_proto_request(mut d, idx, wire.view_of(), policy_now_ms())
+}
+
+// Send an API request over the daemon's own listener, as a server SDK would.
+priv fn policy_request(mut d: BloodKitDaemon, method: str, claims: AuthClaims, body: str) needs { NativeCrypto, NativeWebRtc, NativeNet } {
+    let now_s = NativeNet.now_ms() / 1000
+    let live = claims.clone()
+    live.nbf = now_s - 60
+    live.exp = now_s + 60
+    let .Some(fd) = net_connect_ipv4("127.0.0.1", d.bound_port) else { assert false; return }
+    let text = "POST /twirp/livekit.$method HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer ${policy_token(live)}\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body"
+    let before = d.completed_http
+    assert NativeNet.write_all(fd, std.bytes.of_str(text).view_of()) == 1
+    let tries = 0u64
+    while d.completed_http == before && tries < 100 {
+        d.step(20)
+        tries += 1
+    }
+    let .Some(reply) = net_read_chunk(fd, 2000) else { assert false; return }
+    NativeNet.close(fd)
+    let .Some(reply_text) = body_as_str(reply.view_of()) else { assert false; return }
+    assert policy_status(reply_text, "200")
+}
+
+// Read a client's signaling until its Leave message, which the daemon has already sent.
+priv fn policy_leave_reason(client: i32) -> Option<u32> needs { NativeNet } {
+    let rx = std.bytes.Bytes.new()
+    while net_read_chunk(client, 200) is .Some(chunk) { rx.push_bytes(chunk.view_of()) }
+    let raw = rx.view_of()
+    let at = 0u64
+    while at < raw.len() {
+        let .Some((frame, used)) = decode_ws_frame(raw[at..]) else { return .None }
+        if frame.opcode == .Binary && decode_signal_response(frame.payload.view_of()) is .Some(message) {
+            if message is .Leave(leave) { return .Some(leave.reason) }
+        }
+        at += used
+    }
+    .None
+}
+
+// Read a worker's messages until its job assignment, which the daemon has already sent.
+priv fn policy_assignment(client: i32) -> Option<LkJobAssignment> needs { NativeNet } {
+    let rx = std.bytes.Bytes.new()
+    while net_read_chunk(client, 200) is .Some(chunk) { rx.push_bytes(chunk.view_of()) }
+    let raw = rx.view_of()
+    let at = 0u64
+    while at < raw.len() {
+        let .Some((frame, used)) = decode_ws_frame(raw[at..]) else { return .None }
+        if decode_server_message(frame.payload.view_of()) is .Some(message) {
+            if message is .Assignment(job) { return .Some(job.clone()) }
+        }
+        at += used
+    }
+    .None
+}
+
+priv fn policy_shutdown(mut d: BloodKitDaemon, clients: Vec<i32>) needs { NativeWebRtc, NativeNet } {
+    d.close_all()
+    NativeNet.close(d.listen_fd)
+    for fd in clients { NativeNet.close(fd) }
+}
+
+priv fn policy_has_subscriber(d: BloodKitDaemon, tenant: str, room: str, identity: str) -> bool {
+    match d.host.forwarder.room(tenant, room) {
+        .Some(r) => r.subscriber(identity).is_some(),
+        .None => false,
+    }
+}
+
+test "policy management routes reject missing, foreign-signed, expired and visitor credentials" {
+    provide { NativeCrypto } {
+        let .Some(host) = policy_host() else { assert false; return }
+        assert policy_make_room(mut host, "north", "lobby")
+        let visitor = policy_token(policy_visitor("north", "guest", "lobby"))
+        let stale = policy_admin("north", "lobby")
+        stale.grant.room_create = true
+        stale.grant.room_list = true
+        stale.exp = policy_now_ms() / 1000
+        let expired = policy_token(stale)
+        let north = policy_token(policy_admin("north", "lobby")).split(".")
+        let south = policy_token(policy_admin("south", "lobby")).split(".")
+        assert north.len() == 3 && south.len() == 3
+        let mixed = "${north[0]}.${north[1]}.${south[2]}"
+        let routes = [
+            ("/twirp/livekit.RoomService/CreateRoom", r#"{"name":"new"}"#),
+            ("/twirp/livekit.RoomService/ListRooms", "{}"),
+            ("/twirp/livekit.RoomService/DeleteRoom", r#"{"room":"lobby"}"#),
+            ("/twirp/livekit.AgentDispatchService/CreateDispatch", policy_dispatch_body("lobby")),
+            ("/twirp/livekit.AgentDispatchService/ListDispatch", r#"{"room":"lobby"}"#),
+            ("/twirp/livekit.AgentDispatchService/DeleteDispatch", r#"{"dispatchId":"AD_north-1","room":"lobby"}"#),
+            ("/twirp/livekit.RoomService/ListParticipants", r#"{"room":"lobby"}"#),
+            ("/twirp/livekit.RoomService/RemoveParticipant", r#"{"room":"lobby","identity":"guest"}"#),
+        ]
+        for route in routes {
+            for bad in ["", expired.clone(), mixed.clone()] {
+                assert policy_status(policy_call(mut host, "POST", route.0, bad, route.1), "401")
+            }
+            assert policy_status(policy_call(mut host, "POST", route.0, visitor, route.1), "403")
+        }
+        assert host.rooms.list_rooms("north").len() == 1
+        assert host.dispatches.list_dispatches("north", "lobby").is_empty()
+    }
+}
+
+test "policy operators act only inside their own tenant when room names match" {
+    provide { NativeCrypto } {
+        let .Some(host) = policy_host() else { assert false; return }
+        assert policy_make_room(mut host, "north", "lobby")
+        assert host.rooms.join_participant(policy_visitor("north", "north-guest", "lobby"), "lobby", .Visitor, .Opus, policy_now_ms())
+        let north = policy_token(policy_admin("north", "lobby"))
+        let south = policy_token(policy_admin("south", "lobby"))
+        let south_manager = policy_token(policy_manager("south"))
+        let made = policy_call(mut host, "POST", "/twirp/livekit.AgentDispatchService/CreateDispatch", north, policy_dispatch_body("lobby"))
+        assert policy_status(made, "200")
+        let id = host.dispatches.list_dispatches("north", "lobby")[0].dispatch_id.clone()
+
+        assert !policy_call(mut host, "POST", "/twirp/livekit.RoomService/ListRooms", south_manager, "{}").contains("lobby")
+        assert !policy_call(mut host, "POST", "/twirp/livekit.AgentDispatchService/ListDispatch", south, r#"{"room":"lobby"}"#).contains(id)
+        assert policy_status(policy_call(mut host, "POST", "/twirp/livekit.AgentDispatchService/DeleteDispatch", south, "{\"dispatchId\":${std.json.encode(id)},\"room\":\"lobby\"}"), "404")
+        assert policy_status(policy_call(mut host, "POST", "/twirp/livekit.RoomService/DeleteRoom", south_manager, r#"{"room":"lobby"}"#), "404")
+        assert policy_status(policy_call(mut host, "POST", "/twirp/livekit.RoomService/RemoveParticipant", south, r#"{"room":"lobby","identity":"north-guest"}"#), "404")
+        assert policy_call(mut host, "POST", "/twirp/livekit.RoomService/ListParticipants", south, r#"{"room":"lobby"}"#).contains("\"participants_count\":0")
+
+        let .Some(room) = host.rooms.get_room("north", "lobby") else { assert false; return }
+        assert room.participants.contains("north-guest")
+        assert host.dispatches.claim_pending_job("south", "guide").is_none()
+        assert host.dispatches.list_dispatches("north", "lobby").len() == 1
+    }
+}
+
+priv fn policy_create_bytes(mut host: BloodKitHost, token: str, name: str, pb: bool) -> Vec<u8> needs { NativeCrypto } {
+    let headers: Map<str, str> = Map.new()
+    headers.insert("authorization", "Bearer $token")
+    headers.insert("content-type", if pb { "application/protobuf" } else { "application/json" })
+    let body = if pb {
+        encode_create_room_req(LkCreateRoomReq { name: name.clone() })
+    } else {
+        std.bytes.of_str("{\"name\":${std.json.encode(name)}}")
+    }
+    let request = HttpRequest {
+        method: "POST", path: "/twirp/livekit.RoomService/CreateRoom", query: "", headers, body,
+    }
+    match host.handle_http(request, policy_now_ms()) {
+        .Response { bytes } => bytes,
+        .WsUpgrade { response_bytes: _, claims: _, is_agent: _, proto_mode: _ } => [],
+    }
+}
+
+test "CreateRoom distinguishes duplicates and invalid names at capacity and reuses deleted slots" {
+    provide { NativeCrypto } {
+        for pb in [false, true] {
+            let .Some(host) = policy_host() else { assert false; return }
+            let manager = policy_token(policy_manager("north"))
+            let create = "/twirp/livekit.RoomService/CreateRoom"
+            let capacity = policy_tenant("north").max_rooms
+            for i in 0..capacity {
+                assert policy_status(policy_call(mut host, "POST", create, manager, "{\"name\":\"room-$i\"}"), "200")
+            }
+            assert policy_create_bytes(mut host, manager, "room-0", pb) == http_json_response(409u16, "Conflict", r#"{"code":"already_exists"}"#)
+            assert policy_create_bytes(mut host, manager, "", pb) == http_json_response(400u16, "Bad Request", r#"{"code":"invalid_argument"}"#)
+            assert policy_create_bytes(mut host, manager, "new", pb) == http_json_response(429u16, "Too Many Requests", r#"{"code":"resource_exhausted"}"#)
+            assert host.rooms.get_room("north", "new").is_none()
+            assert host.rooms_active == capacity
+            assert policy_status(policy_call(mut host, "POST", create, policy_token(policy_manager("south")), r#"{"name":"new"}"#), "200")
+            assert policy_status(policy_call(mut host, "POST", "/twirp/livekit.RoomService/DeleteRoom", manager, r#"{"room":"room-0"}"#), "200")
+            let reply = policy_create_bytes(mut host, manager, "new", pb)
+            assert reply.len() >= 12 && body_as_str(reply[0..12]) == .Some("HTTP/1.1 200")
+            assert host.rooms.get_room("north", "new").is_some()
+        }
+    }
+}
+
+test "policy each management route accepts exactly the grant LiveKit SDKs mint for it" {
+    provide { NativeCrypto } {
+        let .Some(host) = policy_host() else { assert false; return }
+        let manager = policy_token(policy_manager("north"))
+        let admin = policy_token(policy_admin("north", "mine"))
+        assert policy_status(policy_call(mut host, "POST", "/twirp/livekit.RoomService/CreateRoom", admin, r#"{"name":"other"}"#), "403")
+        assert policy_status(policy_call(mut host, "POST", "/twirp/livekit.RoomService/CreateRoom", manager, r#"{"name":"mine"}"#), "200")
+        assert policy_status(policy_call(mut host, "POST", "/twirp/livekit.RoomService/ListRooms", admin, "{}"), "403")
+        assert policy_status(policy_call(mut host, "POST", "/twirp/livekit.RoomService/ListRooms", manager, "{}"), "200")
+        for path in ["AgentDispatchService/ListDispatch", "RoomService/ListParticipants"] {
+            assert policy_status(policy_call(mut host, "POST", "/twirp/livekit.$path", manager, r#"{"room":"mine"}"#), "403")
+            assert policy_status(policy_call(mut host, "POST", "/twirp/livekit.$path", admin, r#"{"room":"mine"}"#), "200")
+        }
+        assert policy_status(policy_call(mut host, "POST", "/twirp/livekit.AgentDispatchService/CreateDispatch", admin, policy_dispatch_body("mine")), "200")
+        assert policy_status(policy_call(mut host, "POST", "/twirp/livekit.RoomService/DeleteRoom", admin, r#"{"room":"mine"}"#), "403")
+        assert policy_status(policy_call(mut host, "POST", "/twirp/livekit.RoomService/DeleteRoom", manager, r#"{"room":"mine"}"#), "200")
+    }
+}
+
+test "policy a room admin credential manages only the room it names" {
+    provide { NativeCrypto } {
+        let .Some(host) = policy_host() else { assert false; return }
+        assert policy_make_room(mut host, "north", "mine")
+        assert policy_make_room(mut host, "north", "theirs")
+        assert host.rooms.join_participant(policy_visitor("north", "guest", "theirs"), "theirs", .Visitor, .Opus, policy_now_ms())
+        let owner = policy_token(policy_admin("north", "theirs"))
+        assert policy_status(policy_call(mut host, "POST", "/twirp/livekit.AgentDispatchService/CreateDispatch", owner, policy_dispatch_body("theirs")), "200")
+        let id = host.dispatches.list_dispatches("north", "theirs")[0].dispatch_id.clone()
+        for room in ["mine", ""] {
+            let other = policy_token(policy_admin("north", room))
+            assert policy_status(policy_call(mut host, "POST", "/twirp/livekit.AgentDispatchService/CreateDispatch", other, policy_dispatch_body("theirs")), "403")
+            for path in ["AgentDispatchService/ListDispatch", "RoomService/ListParticipants"] {
+                assert policy_status(policy_call(mut host, "POST", "/twirp/livekit.$path", other, r#"{"room":"theirs"}"#), "403")
+            }
+            assert policy_status(policy_call(mut host, "POST", "/twirp/livekit.RoomService/RemoveParticipant", other, r#"{"room":"theirs","identity":"guest"}"#), "403")
+            assert policy_status(policy_call(mut host, "POST", "/twirp/livekit.AgentDispatchService/DeleteDispatch", other, "{\"dispatchId\":\"$id\",\"room\":\"theirs\"}"), "403")
+        }
+        // Naming the permitted room does not reach a dispatch that belongs to another one.
+        let mine = policy_token(policy_admin("north", "mine"))
+        assert policy_status(policy_call(mut host, "POST", "/twirp/livekit.AgentDispatchService/DeleteDispatch", mine, "{\"dispatchId\":\"$id\",\"room\":\"mine\"}"), "404")
+        assert host.dispatches.list_dispatches("north", "theirs").len() == 1
+        assert policy_status(policy_call(mut host, "POST", "/twirp/livekit.AgentDispatchService/DeleteDispatch", owner, "{\"dispatchId\":\"$id\",\"room\":\"theirs\"}"), "200")
+    }
+}
+
+test "policy RemoveParticipant uses the LiveKit wire shape" {
+    let wire = encode_room_participant_identity(LkRoomParticipantIdentity { room: "a", identity: "b" })
+    let expected: [u8; 6] = [10, 1, 97, 18, 1, 98]
+    assert wire.len() == expected.len()
+    for i in 0..wire.len() { assert wire[i] == expected[i] }
+    let .Some(back) = decode_room_participant_identity(wire.view_of()) else { assert false; return }
+    assert back.room == "a" && back.identity == "b"
+}
+
+test "policy signaling requires a room join grant and workers are never visitors" {
+    provide { NativeCrypto } {
+        let .Some(host) = policy_host() else { assert false; return }
+        let visitor = policy_token(policy_visitor("north", "guest", "lobby"))
+        let no_join = policy_visitor("north", "guest", "lobby")
+        no_join.grant.room_join = false
+        let worker = policy_no_grants()
+        worker.agent = true
+        let agent = policy_token(policy_claims("north", "worker", worker))
+        for path in ["/rtc", "/rtc/validate"] {
+            assert policy_status(policy_call(mut host, "GET", path, "", ""), "401")
+            assert policy_status(policy_call(mut host, "GET", path, policy_token(no_join), ""), "403")
+            assert policy_status(policy_call(mut host, "GET", path, policy_token(policy_visitor("north", "guest", "")), ""), "403")
+            assert policy_status(policy_call(mut host, "GET", path, agent, ""), "403")
+        }
+        assert policy_call(mut host, "GET", "/rtc", visitor, "") == "101"
+        let nameless = policy_token(policy_visitor("north", "", "lobby"))
+        for path in ["/rtc", "/rtc/validate"] {
+            assert policy_status(policy_call(mut host, "GET", path, nameless, ""), "400")
+        }
+        assert policy_status(policy_call(mut host, "GET", "/agent", "", ""), "401")
+        assert policy_status(policy_call(mut host, "GET", "/agent", visitor, ""), "403")
+        assert policy_call(mut host, "GET", "/agent", agent, "") == "101"
+    }
+}
+
+test "policy worker registration requires the agent grant, not room admin" {
+    provide { NativeCrypto } {
+        let .Some(host) = policy_host() else { assert false; return }
+        for room in ["", "lobby"] {
+            let admin = policy_token(policy_admin("north", room))
+            assert policy_status(policy_call(mut host, "GET", "/agent", admin, ""), "403")
+        }
+    }
+}
+
+test "policy error bodies and metrics never echo credentials, identities or rooms" {
+    provide { NativeCrypto } {
+        let .Some(host) = policy_host() else { assert false; return }
+        assert policy_make_room(mut host, "north", "private-room")
+        let visitor = policy_token(policy_visitor("north", "guest-identity", "private-room"))
+        let replies = [
+            policy_call(mut host, "POST", "/twirp/livekit.RoomService/CreateRoom", visitor, "{"),
+            policy_call(mut host, "POST", "/twirp/livekit.RoomService/CreateRoom", "${visitor}x", "{}"),
+            policy_call(mut host, "POST", "/twirp/livekit.RoomService/CreateRoom", policy_token(policy_manager("north")), "{\"bad\":\"$visitor\"}"),
+            policy_call(mut host, "GET", "/rtc", "${visitor}x", ""),
+            policy_call(mut host, "GET", "/metrics", visitor, ""),
+            render_prometheus(host.metrics_snapshot()),
+        ]
+        for reply in replies {
+            assert !reply.is_empty()
+            for private_value in [visitor.clone(), "policy-fixture-secret", "policy-key-", "policy-metrics-password", "guest-identity", "private-room"] {
+                assert !reply.contains(private_value)
+            }
+        }
+    }
+}
+
+test "policy matching room names in two tenants share no roster, tracks or subscriptions" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let .Some(d) = policy_daemon() else { assert false; return }
+        let clients: Vec<i32> = [
+            policy_join(mut d, policy_visitor("north", "same-name", "lobby")),
+            policy_join(mut d, policy_visitor("south", "same-name", "lobby")),
+            policy_join(mut d, policy_visitor("north", "peer", "lobby")),
+        ]
+        assert d.conns[0].joined_room && d.conns[1].joined_room && d.conns[2].joined_room
+        policy_add_track(mut d, 0)
+        assert d.conns[2].sub_tracks.len() == 1
+        assert d.conns[1].sub_tracks.is_empty()
+        let roster = collect_other_participants(d.conns, 1, "south", "lobby")
+        assert roster.is_empty()
+        assert !policy_has_subscriber(d, "south", "lobby", "peer")
+        policy_shutdown(mut d, clients)
+    }
+}
+
+test "policy a session refused by a full room receives no media session or tracks" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let .Some(d) = policy_daemon() else { assert false; return }
+        let clients: Vec<i32> = [
+            policy_join(mut d, policy_visitor("north", "guest", "lobby")),
+            policy_join(mut d, policy_visitor("north", "guide", "lobby")),
+        ]
+        policy_add_track(mut d, 0)
+        clients.push(policy_join(mut d, policy_visitor("north", "third", "lobby")))
+        assert !d.conns[2].joined_room
+        let refused = d.conns[2].closed || (d.conns[2].pub_rtc.is_none() && d.conns[2].sub_rtc.is_none())
+        let tracks = d.conns[2].sub_tracks.len()
+        let subscribed = policy_has_subscriber(d, "north", "lobby", "third")
+        let reason = policy_leave_reason(clients[2])
+        policy_shutdown(mut d, clients)
+        assert reason == .Some(7u32)
+        assert refused
+        assert tracks == 0
+        assert !subscribed
+    }
+}
+
+test "policy a newer session replaces the older one with the same identity" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let .Some(d) = policy_daemon() else { assert false; return }
+        let guest = policy_visitor("north", "guest", "lobby")
+        let clients: Vec<i32> = [
+            policy_join(mut d, guest),
+            policy_join(mut d, policy_visitor("north", "guide", "lobby")),
+            policy_join(mut d, policy_visitor("south", "guest", "lobby")),
+        ]
+        policy_add_track(mut d, 0)
+        policy_add_track(mut d, 1)
+        assert d.conns[1].sub_tracks.len() == 1 && d.conns[1].sub_tracks[0].active
+        clients.push(policy_join(mut d, guest))
+        assert !d.conns[1].sub_tracks[0].active
+        assert d.conns[0].closed && !d.conns[1].closed && !d.conns[2].closed && !d.conns[3].closed
+        assert d.conns[3].joined_room && d.conns[3].sub_tracks.len() == 1
+        // Cleaning up the old connection must not remove the replacement's membership.
+        cleanup_closed_conns(mut d, policy_now_ms())
+        let .Some(room) = d.host.rooms.get_room("north", "lobby") else { assert false; return }
+        assert room.participants.len() == 2 && room.participants.contains("guest")
+        assert policy_has_subscriber(d, "north", "lobby", "guest")
+        let reason = policy_leave_reason(clients[0])
+        policy_shutdown(mut d, clients)
+        assert reason == .Some(2u32)
+    }
+}
+
+test "policy removing a participant disconnects only that participant" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let .Some(d) = policy_daemon() else { assert false; return }
+        let clients: Vec<i32> = [
+            policy_join(mut d, policy_visitor("north", "guest", "lobby")),
+            policy_join(mut d, policy_visitor("north", "guide", "lobby")),
+        ]
+        let admin = policy_admin("north", "lobby")
+        policy_request(mut d, "RoomService/RemoveParticipant", admin, r#"{"room":"lobby","identity":"guest"}"#)
+        let .Some(room) = d.host.rooms.get_room("north", "lobby") else { assert false; return }
+        assert !room.participants.contains("guest") && room.participants.contains("guide")
+        assert !policy_has_subscriber(d, "north", "lobby", "guest")
+        let missing = policy_call(mut d.host, "POST", "/twirp/livekit.RoomService/RemoveParticipant", policy_token(admin), r#"{"room":"lobby","identity":"guest"}"#)
+        let reason = policy_leave_reason(clients[0])
+        let remaining = d.conns.len()
+        policy_shutdown(mut d, clients)
+        assert remaining == 1
+        assert reason == .Some(4u32)
+        assert policy_status(missing, "404")
+    }
+}
+
+test "policy a session without an identity is refused" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let .Some(d) = policy_daemon() else { assert false; return }
+        let clients: Vec<i32> = [policy_join(mut d, policy_visitor("north", "", "lobby"))]
+        let refused = d.conns[0].closed || (d.conns[0].pub_rtc.is_none() && d.conns[0].sub_rtc.is_none())
+        policy_shutdown(mut d, clients)
+        assert refused
+    }
+}
+
+test "policy canPublish false prevents announcing a track" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let .Some(d) = policy_daemon() else { assert false; return }
+        let listener_only = policy_visitor("north", "guest", "lobby")
+        listener_only.grant.can_publish = false
+        let clients: Vec<i32> = [
+            policy_join(mut d, listener_only),
+            policy_join(mut d, policy_visitor("north", "guide", "lobby")),
+        ]
+        policy_add_track(mut d, 0)
+        let published = d.conns[0].published_tracks.len()
+        let announced = d.conns[1].sub_tracks.len()
+        policy_shutdown(mut d, clients)
+        assert published == 0
+        assert announced == 0
+    }
+}
+
+test "policy canSubscribe false receives neither existing nor new audio" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let .Some(d) = policy_daemon() else { assert false; return }
+        let clients: Vec<i32> = [policy_join(mut d, policy_visitor("north", "guide", "lobby"))]
+        policy_add_track(mut d, 0)
+        let publisher_only = policy_visitor("north", "guest", "lobby")
+        publisher_only.grant.can_subscribe = false
+        clients.push(policy_join(mut d, publisher_only))
+        assert d.conns[1].joined_room
+        let existing = d.conns[1].sub_tracks.len()
+        policy_add_track(mut d, 0)
+        let total = d.conns[1].sub_tracks.len()
+        let subscribed = policy_has_subscriber(d, "north", "lobby", "guest")
+        policy_shutdown(mut d, clients)
+        assert existing == 0
+        assert total == 0
+        assert !subscribed
+    }
+}
+
+test "policy deleting a room disconnects its members" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let .Some(d) = policy_daemon() else { assert false; return }
+        let clients: Vec<i32> = [
+            policy_join(mut d, policy_visitor("north", "guest", "lobby")),
+            policy_join(mut d, policy_visitor("south", "guest", "lobby")),
+        ]
+        policy_request(mut d, "RoomService/DeleteRoom", policy_manager("north"), r#"{"room":"lobby"}"#)
+        let north_open = false
+        let south_open = false
+        for c in d.conns {
+            if !c.closed && c.tenant_id == "north" { north_open = true }
+            if !c.closed && c.tenant_id == "south" { south_open = true }
+        }
+        let reason = policy_leave_reason(clients[0])
+        policy_shutdown(mut d, clients)
+        assert south_open
+        assert !north_open
+        assert reason == .Some(5u32)
+    }
+}
+
+test "policy deleting a room withdraws its pending dispatch" {
+    provide { NativeCrypto } {
+        let .Some(host) = policy_host() else { assert false; return }
+        assert policy_make_room(mut host, "north", "lobby")
+        let admin = policy_token(policy_admin("north", "lobby"))
+        assert policy_status(policy_call(mut host, "POST", "/twirp/livekit.AgentDispatchService/CreateDispatch", admin, policy_dispatch_body("lobby")), "200")
+        assert policy_status(policy_call(mut host, "POST", "/twirp/livekit.RoomService/DeleteRoom", policy_token(policy_manager("north")), r#"{"room":"lobby"}"#), "200")
+        assert host.dispatches.claim_pending_job("north", "guide").is_none()
+    }
+}
+
+priv fn policy_worker(tenant: str) -> AuthClaims {
+    let grant = policy_no_grants()
+    grant.agent = true
+    policy_claims(tenant, "worker", grant)
+}
+
+priv fn policy_accept_offer(mut d: BloodKitDaemon, idx: u64, job_id: str) needs { NativeCrypto, NativeNet } {
+    let wire = encode_worker_message(.Availability(LkAvailabilityResp {
+        job_id: job_id.clone(), available: true, participant_identity: "bot",
+    }))
+    handle_agent_proto_message(mut d, idx, wire.view_of(), policy_now_ms())
+}
+
+test "policy dispatch offers and assignments stay with the owning tenant's worker" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let .Some(d) = policy_daemon() else { assert false; return }
+        let clients: Vec<i32> = [policy_attach(mut d, policy_worker("south"), .AgentWs), policy_attach(mut d, policy_worker("north"), .AgentWs)]
+        assert policy_make_room(mut d.host, "north", "lobby")
+        let admin = policy_token(policy_admin("north", "lobby"))
+        assert policy_status(policy_call(mut d.host, "POST", "/twirp/livekit.AgentDispatchService/CreateDispatch", admin, policy_dispatch_body("lobby")), "200")
+        pump_webrtc_and_agents(mut d, policy_now_ms())
+        assert d.conns[0].pending_offers.is_empty() && d.conns[1].pending_offers.len() == 1
+        let id = d.conns[1].pending_offers[0].dispatch_id.clone()
+        policy_accept_offer(mut d, 0, id)
+        assert d.conns[0].active_jobs.is_empty()
+        policy_accept_offer(mut d, 1, id)
+        assert d.conns[1].active_jobs.len() == 1
+        policy_shutdown(mut d, clients)
+    }
+}
+
+test "policy a dispatch deleted after its offer is never assigned" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let .Some(d) = policy_daemon() else { assert false; return }
+        let clients: Vec<i32> = [policy_attach(mut d, policy_worker("north"), .AgentWs)]
+        assert policy_make_room(mut d.host, "north", "lobby")
+        let admin = policy_token(policy_admin("north", "lobby"))
+        assert policy_status(policy_call(mut d.host, "POST", "/twirp/livekit.AgentDispatchService/CreateDispatch", admin, policy_dispatch_body("lobby")), "200")
+        pump_webrtc_and_agents(mut d, policy_now_ms())
+        assert d.conns[0].pending_offers.len() == 1
+        let id = d.conns[0].pending_offers[0].dispatch_id.clone()
+        assert d.host.dispatches.delete_dispatch("north", id)
+        policy_accept_offer(mut d, 0, id)
+        let assigned = d.conns[0].active_jobs.len()
+        policy_shutdown(mut d, clients)
+        assert assigned == 0
+    }
+}
+
+test "policy an unanswered offer returns to the queue when its worker disconnects" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let .Some(d) = policy_daemon() else { assert false; return }
+        let clients: Vec<i32> = [policy_attach(mut d, policy_worker("north"), .AgentWs)]
+        assert policy_make_room(mut d.host, "north", "lobby")
+        let admin = policy_token(policy_admin("north", "lobby"))
+        assert policy_status(policy_call(mut d.host, "POST", "/twirp/livekit.AgentDispatchService/CreateDispatch", admin, policy_dispatch_body("lobby")), "200")
+        pump_webrtc_and_agents(mut d, policy_now_ms())
+        assert d.conns[0].pending_offers.len() == 1
+        d.conns[0].closed = true
+        cleanup_closed_conns(mut d, policy_now_ms())
+        let requeued = d.host.dispatches.claim_pending_job("north", "guide").is_some()
+        policy_shutdown(mut d, clients)
+        assert requeued
+    }
+}
+
+test "policy LiveKit publish grants parse with the SDK's names and defaults" {
+    provide { NativeCrypto } {
+        let tenants = TenantRegistry.new()
+        assert tenants.register(policy_tenant("north"))
+        let now_s = policy_now_ms() / 1000
+        // Video grant bodies as livekit-server-sdk serializes them.
+        let cases = [
+            (r#"{}"#, true, true, 0u64),
+            (r#"{"canPublish":false}"#, false, false, 0u64),
+            (r#"{"canPublish":false,"canPublishData":true}"#, false, true, 0u64),
+            (r#"{"canPublishData":false}"#, true, false, 0u64),
+            (r#"{"canPublishSources":["microphone","screen_share_audio"]}"#, true, true, 2u64),
+        ]
+        for item in cases {
+            let body = "{\"iss\":\"policy-key-north\",\"exp\":${now_s + 60},\"video\":${item.0}}"
+            let .Some(token) = sign_segments(policy_tenant("north").api_secret, r#"{"alg":"HS256"}"#, body) else { assert false; return }
+            let .Some(claims) = verify_hs256_jwt(tenants, token, now_s) else { assert false; return }
+            assert claims.grant.can_publish == item.1
+            assert claims.grant.can_publish_data == item.2
+            assert claims.grant.can_publish_sources.len() == item.3
+        }
+        let limited = policy_visitor("north", "guest", "lobby")
+        limited.grant.can_publish_sources = ["microphone"]
+        let .Some(back) = verify_hs256_jwt(tenants, policy_token(limited), now_s) else { assert false; return }
+        assert back.grant.can_publish_sources.len() == 1 && back.grant.can_publish_sources[0] == "microphone"
+    }
+}
+
+test "policy canPublishSources admits only the listed track sources" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let .Some(d) = policy_daemon() else { assert false; return }
+        let microphone_only = policy_visitor("north", "guest", "lobby")
+        microphone_only.grant.can_publish_sources = ["microphone"]
+        let clients: Vec<i32> = [
+            policy_join(mut d, microphone_only),
+            policy_join(mut d, policy_visitor("north", "guide", "lobby")),
+        ]
+        // Unknown, camera, screen share, screen share audio, and an undefined value.
+        for source in [0u32, 1u32, 3u32, 4u32, 99u32] {
+            let wire = encode_signal_request(.AddTrack(LkAddTrackRequest { cid: "x", name: "x", source: source }))
+            handle_rtc_proto_request(mut d, 0, wire.view_of(), policy_now_ms())
+        }
+        let refused = d.conns[0].published_tracks.len() + d.conns[1].sub_tracks.len()
+        let may_send_unannounced = may_send_rtp(d.conns[0])
+        policy_add_track(mut d, 0)
+        let accepted = d.conns[0].published_tracks.len()
+        let may_send_announced = may_send_rtp(d.conns[0])
+
+        // The client learns its limits, so SDKs can refuse locally before asking.
+        let info = build_lk_participant_info(d.conns[0], 2u32)
+        let .Some(permission) = info.permission else { assert false; return }
+        let wire = encode_participant_permission(permission)
+        let .Some(back) = decode_participant_permission(wire.view_of()) else { assert false; return }
+
+        let misspelled = microphone_only.clone()
+        misspelled.grant.can_publish_sources = ["Microphone", "unknown"]
+        d.conns[0].claims = .Some(misspelled)
+        let by_bad_name = may_publish_source(d.conns[0], 0u32) || may_publish_source(d.conns[0], 2u32)
+        policy_shutdown(mut d, clients)
+        assert refused == 0
+        assert !may_send_unannounced
+        assert accepted == 1
+        assert may_send_announced
+        assert back.can_publish_sources.len() == 1 && back.can_publish_sources[0] == 2u8
+        assert !by_bad_name
+    }
+}
+
+test "policy RTP without an approved track is not forwarded" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let .Some(d) = policy_daemon() else { assert false; return }
+        let camera_only = policy_visitor("north", "guest", "lobby")
+        camera_only.grant.can_publish_sources = ["camera"]
+        let clients: Vec<i32> = [
+            policy_join(mut d, camera_only),
+            policy_join(mut d, policy_visitor("north", "guide", "lobby")),
+        ]
+        policy_add_track(mut d, 0)
+        let .Some(sender) = policy_mem_pair(mut d, 0, true) else { assert false; return }
+        let .Some(receiver) = policy_mem_pair(mut d, 1, false) else { assert false; return }
+        policy_send_rtp(mut d, 0, sender, 1u16)
+        let received = d.host.srtp_packets_unprotected
+        let forwarded = d.host.srtp_packets_protected
+        sender.close()
+        receiver.close()
+        policy_shutdown(mut d, clients)
+        assert received == 1
+        assert forwarded == 0
+    }
+}
+
+priv fn policy_config_accepts(public_url: str) -> bool {
+    let tenant = policy_tenant("north")
+    parse_host_config_json("{\"bind_host\":\"0.0.0.0\",\"http_port\":7880,\"metrics_user\":\"monitor\",\"metrics_pass\":\"policy-metrics-password\",\"node_ip\":\"192.0.2.10\",\"public_url\":${std.json.encode(public_url)},\"tenants\":[{\"tenant_id\":\"north\",\"api_key\":\"${tenant.api_key}\",\"api_secret\":\"${tenant.api_secret}\",\"agent_name\":\"guide\",\"max_rooms\":1}]}").is_some()
+}
+
+test "policy the public worker URL must be wss except on loopback" {
+    for url in ["", "wss://rtc.example.com", "wss://rtc.example.com/", "wss://rtc.example.com:8443",
+        "wss://192.0.2.10:443", "wss://[2001:db8::1]:443", "wss://localhost",
+        "ws://localhost:7880", "ws://127.0.0.1:7880", "ws://127.8.9.10", "ws://[::1]:7880"] {
+        assert policy_config_accepts(url)
+    }
+    for url in ["ws://rtc.example.com", "ws://192.0.2.10:7880", "ws://127.example.com", "ws://127.0.0.1.example.com",
+        "ws://127.0.0.256", "ws://127.0.0", "ws://localhost.example.com", "ws://localhost@example.com", "ws://[::2]",
+        "https://rtc.example.com", "rtc.example.com", "WSS://rtc.example.com", "wss://", "wss:///", "wss://:443", "wss://[]",
+        "wss://user:secret@example.com", "wss://example.com/path", "wss://example.com?token=x", "wss://example.com#x",
+        "wss://example.com:", "wss://example.com:0", "wss://example.com:65536", "wss://example.com:12x",
+        "wss://exa mple.com", "wss://example.com\r\nX: y", "wss://[::1", "wss://[::1]x"] {
+        assert !policy_config_accepts(url)
+    }
+}
+
+test "policy job assignments never advertise plaintext signaling off loopback" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        for item in [
+            ("127.0.0.1", "", "loopback"),
+            ("192.0.2.10", "", ""),
+            ("192.0.2.10", "wss://rtc.example.com", "wss://rtc.example.com"),
+            ("127.0.0.1", "wss://rtc.example.com", "wss://rtc.example.com"),
+        ] {
+            let .Some(d) = policy_daemon() else { assert false; return }
+            d.host.node_ip = item.0.clone()
+            d.host.public_url = item.1.clone()
+            let clients: Vec<i32> = [policy_attach(mut d, policy_worker("north"), .AgentWs)]
+            assert policy_make_room(mut d.host, "north", "lobby")
+            let admin = policy_token(policy_admin("north", "lobby"))
+            assert policy_status(policy_call(mut d.host, "POST", "/twirp/livekit.AgentDispatchService/CreateDispatch", admin, policy_dispatch_body("lobby")), "200")
+            pump_webrtc_and_agents(mut d, policy_now_ms())
+            let id = d.conns[0].pending_offers[0].dispatch_id.clone()
+            policy_accept_offer(mut d, 0, id)
+            let assigned = policy_assignment(clients[0])
+            let expected = if item.2 == "loopback" { "ws://127.0.0.1:${d.bound_port}" } else { item.2.clone() }
+            policy_shutdown(mut d, clients)
+            let .Some(job) = assigned else { assert false; return }
+            assert job.url == expected
+            assert !job.token.is_empty()
+        }
+    }
+}
+
+// Replace a connection's transport with an in-memory DTLS pair. Returns the browser end.
+priv fn policy_mem_pair(mut d: BloodKitDaemon, idx: u64, publisher: bool) -> Option<WebRtcSession> needs { NativeWebRtc } {
+    let .Some(client) = webrtc_create_mem(true) else { return .None }
+    let .Some(server) = webrtc_create_mem(false) else { return .None }
+    let .Some(client_fp) = client.local_fingerprint() else { return .None }
+    let .Some(server_fp) = server.local_fingerprint() else { return .None }
+    if !client.set_remote_fingerprint(server_fp) || !server.set_remote_fingerprint(client_fp) { return .None }
+    if !drive_mem_dtls_handshake(client, server) { return .None }
+    if publisher {
+        if d.conns[idx].pub_rtc is .Some(old) { old.close() }
+        d.conns[idx].pub_rtc = .Some(server)
+    } else {
+        if d.conns[idx].sub_rtc is .Some(old) { old.close() }
+        d.conns[idx].sub_rtc = .Some(server)
+    }
+    .Some(client)
+}
+
+// Send one real SRTP packet from the browser end through the daemon's forwarding loop.
+priv fn policy_send_rtp(mut d: BloodKitDaemon, idx: u64, client: WebRtcSession, seq: u16) needs { NativeWebRtc, NativeNet } {
+    let frame = RtpFrame {
+        payload_type: 111u8, sequence_number: seq, timestamp: 960u32, ssrc: 77u32, marker: false,
+        codec: .Opus, payload: [0xf8u8, 0xffu8, 0xfeu8],
+        playout_delay_min_ms: .None, playout_delay_max_ms: .None,
+    }
+    let .Some(wire) = marshal_rtp(frame, 0u8) else { assert false; return }
+    assert client.send_rtp(wire.view_of()).is_some()
+    let .Some(server) = d.conns[idx].pub_rtc else { assert false; return }
+    while client.pop_outbound() is .Some(datagram) { let _ = server.feed_datagram(datagram.view_of()) }
+    pump_webrtc_and_agents(mut d, policy_now_ms())
+}
+
+test "policy RTP is forwarded only from publishers to subscribers" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let .Some(d) = policy_daemon() else { assert false; return }
+        let clients: Vec<i32> = [
+            policy_join(mut d, policy_visitor("north", "guest", "lobby")),
+            policy_join(mut d, policy_visitor("north", "guide", "lobby")),
+        ]
+        policy_add_track(mut d, 0)
+        let .Some(sender) = policy_mem_pair(mut d, 0, true) else { assert false; return }
+        let .Some(receiver) = policy_mem_pair(mut d, 1, false) else { assert false; return }
+        policy_send_rtp(mut d, 0, sender, 1u16)
+        let allowed = d.host.srtp_packets_protected
+
+        let guest = policy_visitor("north", "guest", "lobby")
+        let silenced = guest.clone()
+        silenced.grant.can_publish = false
+        d.conns[0].claims = .Some(silenced)
+        policy_send_rtp(mut d, 0, sender, 2u16)
+        let without_publish = d.host.srtp_packets_protected
+        d.conns[0].claims = .Some(guest)
+
+        let guide = policy_visitor("north", "guide", "lobby")
+        let deaf = guide.clone()
+        deaf.grant.can_subscribe = false
+        d.conns[1].claims = .Some(deaf)
+        policy_send_rtp(mut d, 0, sender, 3u16)
+        let without_subscribe = d.host.srtp_packets_protected
+        d.conns[1].claims = .Some(guide)
+
+        d.conns[0].joined_room = false
+        policy_send_rtp(mut d, 0, sender, 4u16)
+        let without_membership = d.host.srtp_packets_protected
+        d.conns[0].joined_room = true
+
+        policy_send_rtp(mut d, 0, sender, 5u16)
+        let restored = d.host.srtp_packets_protected
+        let received = d.host.srtp_packets_unprotected
+        sender.close()
+        receiver.close()
+        policy_shutdown(mut d, clients)
+        assert received == 5
+        assert allowed == 1
+        assert without_publish == 1
+        assert without_subscribe == 1
+        assert without_membership == 1
+        assert restored == 2
+    }
+}
+
+test "policy data needs membership and permission, and transcripts come from agents" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let .Some(d) = policy_daemon() else { assert false; return }
+        let agent = policy_visitor("north", "guide", "lobby")
+        agent.grant.agent = true
+        let clients: Vec<i32> = [
+            policy_join(mut d, policy_visitor("north", "guest", "lobby")),
+            policy_join(mut d, agent),
+        ]
+        let rpc_request = 10u32
+        let transcription = 7u32
+        assert may_send_data(d.conns[0], 0u32) && may_send_data(d.conns[0], rpc_request)
+        assert !may_send_data(d.conns[0], transcription)
+        assert may_send_data(d.conns[1], transcription)
+        let claims = policy_visitor("north", "guest", "lobby")
+        claims.grant.can_publish_data = false
+        d.conns[0].claims = .Some(claims)
+        assert !may_send_data(d.conns[0], 0u32) && !may_send_data(d.conns[0], rpc_request)
+        d.conns[1].joined_room = false
+        assert !may_send_data(d.conns[1], 0u32) && !may_send_data(d.conns[1], transcription)
+        d.conns[1].joined_room = true
+        policy_shutdown(mut d, clients)
+    }
+}
+
+test "policy data addressed by identity or session ID reaches only its recipients" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let .Some(d) = policy_daemon() else { assert false; return }
+        let clients: Vec<i32> = [policy_attach(mut d, policy_visitor("north", "guest", "lobby"), .RtcWs)]
+        let nobody: Vec<str> = []
+        let guest: Vec<str> = ["guest"]
+        let other: Vec<str> = ["other"]
+        let guest_sid: Vec<str> = ["PA_policy_0"]
+        assert is_addressed(d.conns[0], nobody, nobody)
+        assert is_addressed(d.conns[0], guest, nobody)
+        assert is_addressed(d.conns[0], nobody, guest_sid)
+        assert is_addressed(d.conns[0], other, guest_sid)
+        assert !is_addressed(d.conns[0], other, nobody)
+        assert !is_addressed(d.conns[0], nobody, other)
+        policy_shutdown(mut d, clients)
+    }
+}
+
+test "policy JSON signaling refuses media and data to a session that did not join" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let .Some(d) = policy_daemon() else { assert false; return }
+        let guest = policy_visitor("north", "guest", "lobby")
+        let clients: Vec<i32> = [policy_join(mut d, guest), policy_attach(mut d, guest, .RtcWs)]
+        d.conns[1].proto_mode = false
+        let offer = "v=0\\r\\na=ice-ufrag:cliu\\r\\na=ice-pwd:clipassword1234567890\\r\\na=fingerprint:sha-256 AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99\\r\\na=rtpmap:111 opus/48000/2\\r\\n"
+        for request in ["{\"kind\":\"sdp_offer\",\"sdp\":\"$offer\"}", r#"{"kind":"data","topic":"lk.chat","payload":"x"}"#] {
+            handle_ws_text_signal(mut d, 1, std.bytes.of_str(request).view_of())
+            let .Some(raw) = net_read_chunk(clients[1], 2000) else { assert false; return }
+            let .Some((frame, _)) = decode_ws_frame(raw.view_of()) else { assert false; return }
+            let .Some(reply) = body_as_str(frame.payload.view_of()) else { assert false; return }
+            assert reply.contains("\"ok\":false")
+        }
+        assert d.conns[1].pub_rtc.is_none()
+        policy_shutdown(mut d, clients)
+    }
+}
+
+priv fn policy_update(mut d: BloodKitDaemon, idx: u64, update: LkUpdateMetadata) needs { NativeWebRtc, NativeNet } {
+    let wire = encode_signal_request(.UpdateMetadata(update.clone()))
+    handle_rtc_proto_request(mut d, idx, wire.view_of(), policy_now_ms())
+}
+
+// Every signal frame already queued on a client. The daemon writes synchronously to a
+// loopback peer, so an empty read means nothing more was sent.
+priv fn policy_frames(client: i32) -> Vec<LkSignalResponse> needs { NativeNet } {
+    let raw: Vec<u8> = []
+    while net_read_chunk(client, 50) is .Some(chunk) { for b in chunk { raw.push(b) } }
+    let frames: Vec<LkSignalResponse> = []
+    let at = 0u64
+    while at < raw.len() {
+        let .Some((frame, used)) = decode_ws_frame(raw[at..]) else { break }
+        at += used
+        if decode_signal_response(frame.payload.view_of()) is .Some(message) { frames.push(message) }
+    }
+    assert at == raw.len()
+    frames
+}
+
+priv fn policy_agent(tenant: str, identity: str, room: str) -> AuthClaims {
+    let claims = policy_visitor(tenant, identity, room)
+    claims.grant.can_update_own_metadata = true
+    claims.grant.agent = true
+    claims
+}
+
+test "policy agent attributes reach the whole room, late joiners and no other tenant" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let .Some(d) = policy_daemon() else { assert false; return }
+        let clients: Vec<i32> = [
+            policy_join(mut d, policy_agent("north", "aux", "lobby")),
+            policy_join(mut d, policy_visitor("north", "guest", "lobby")),
+            policy_join(mut d, policy_visitor("south", "guest", "lobby")),
+        ]
+        for fd in clients { let _ = policy_frames(fd) }
+        policy_update(mut d, 0, LkUpdateMetadata { request_id: 7, attributes: [("lk.agent.state", "listening")] })
+        let agent = policy_frames(clients[0])
+        let guest = policy_frames(clients[1])
+        let other = policy_frames(clients[2])
+        let late = collect_other_participants(d.conns, 1, "north", "lobby")
+        policy_shutdown(mut d, clients)
+
+        assert guest.len() == 1 && agent.len() == 2 && other.is_empty()
+        assert agent[0] == guest[0]
+        assert agent[1] == .RequestResponse(LkRequestResponse { request_id: 7 })
+        let .Update(update) = guest[0] else { assert false; return }
+        assert update.participants.len() == 1
+        assert update.participants[0].identity == "aux" && update.participants[0].version == 2
+        assert update.participants[0].attributes == [("lk.agent.state", "listening")]
+        assert late.len() == 1 && late[0].attributes == [("lk.agent.state", "listening")]
+    }
+}
+
+test "policy a replaced session cannot speak for the session that replaced it" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let .Some(d) = policy_daemon() else { assert false; return }
+        let aux = policy_agent("north", "aux", "lobby")
+        let clients: Vec<i32> = [policy_join(mut d, aux), policy_join(mut d, aux)]
+        assert !d.conns[0].joined_room && d.conns[1].joined_room
+        for fd in clients { let _ = policy_frames(fd) }
+        policy_update(mut d, 0, LkUpdateMetadata { name: "Other", attributes: [("lk.agent.state", "listening")] })
+        let member = policy_frames(clients[1])
+        let info = build_lk_participant_info(d.conns[1], 2u32)
+        policy_shutdown(mut d, clients)
+        assert member.is_empty()
+        assert info.name == "aux" && info.attributes.is_empty()
+    }
+}
+
+test "policy a visitor cannot announce attributes, a name or metadata" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let .Some(d) = policy_daemon() else { assert false; return }
+        let clients: Vec<i32> = [
+            policy_join(mut d, policy_visitor("north", "guest", "lobby")),
+            policy_join(mut d, policy_agent("north", "aux", "lobby")),
+        ]
+        for fd in clients { let _ = policy_frames(fd) }
+        policy_update(mut d, 0, LkUpdateMetadata { request_id: 9, name: "Aux", metadata: "x", attributes: [("lk.agent.state", "listening")] })
+        policy_update(mut d, 0, LkUpdateMetadata { attributes: [("lk.agent.state", "listening")] })
+        let guest = policy_frames(clients[0])
+        let agent = policy_frames(clients[1])
+        let info = build_lk_participant_info(d.conns[0], 2u32)
+        policy_shutdown(mut d, clients)
+
+        assert agent.is_empty() && guest.len() == 1
+        let .RequestResponse(refusal) = guest[0] else { assert false; return }
+        assert refusal.request_id == 9 && refusal.reason == LK_REQUEST_NOT_ALLOWED
+        assert info.name == "guest" && info.metadata == "" && info.attributes.is_empty() && info.version == 1
+    }
+}
+
+// Open /rtc through the daemon's own listener, as an SDK does, and return the client end.
+priv fn policy_dial(mut d: BloodKitDaemon, token: str, query: str) -> i32 needs { NativeCrypto, NativeWebRtc, NativeNet } {
+    let before = d.conns.len()
+    let .Some(client) = net_connect_ipv4("127.0.0.1", d.bound_port) else { return -1 }
+    d.step(2000)
+    let text = "GET /rtc?access_token=$token&auto_subscribe=1&sdk=js&protocol=16$query HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    assert NativeNet.write_all(client, std.bytes.of_str(text).view_of()) == 1
+    let tries = 0u64
+    while d.conns.len() > before && d.conns[before].phase == .HttpReading && tries < 100 {
+        d.step(20)
+        tries += 1
+    }
+    client
+}
+
+// The status code of an upgrade response and the first signal that followed it.
+priv fn policy_answer(client: i32) -> (str, Option<LkSignalResponse>) needs { NativeNet } {
+    let rx = std.bytes.Bytes.new()
+    while net_read_chunk(client, 200) is .Some(chunk) { rx.push_bytes(chunk.view_of()) }
+    let raw = rx.view_of()
+    let .Some(end) = find_header_end(raw) else { return ("", .None) }
+    let .Some(head) = body_as_str(raw[..end]) else { return ("", .None) }
+    let status = head[9..12].clone()
+    if raw.len() <= end + 4 { return (status, .None) }
+    let .Some((frame, _)) = decode_ws_frame(raw[end + 4..]) else { return (status, .None) }
+    (status, decode_signal_response(frame.payload.view_of()))
+}
+
+priv fn policy_live(claims: AuthClaims) -> AuthClaims needs { NativeNet } {
+    let now_s = NativeNet.now_ms() / 1000
+    let live = claims.clone()
+    live.nbf = now_s - 60
+    live.exp = now_s + 600
+    live
+}
+
+test "policy a resume is sent to a full join without disturbing live sessions or jobs" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let .Some(d) = policy_daemon() else { assert false; return }
+        let guest = policy_live(policy_visitor("north", "guest", "lobby"))
+        let clients: Vec<i32> = [
+            policy_attach(mut d, policy_worker("north"), .AgentWs),
+            policy_join(mut d, guest),
+            policy_join(mut d, policy_live(policy_visitor("north", "bot", "lobby"))),
+            policy_join(mut d, policy_live(policy_visitor("south", "guest", "lobby"))),
+        ]
+        policy_add_track(mut d, 1)
+        let admin = policy_token(policy_admin("north", "lobby"))
+        assert policy_status(policy_call(mut d.host, "POST", "/twirp/livekit.AgentDispatchService/CreateDispatch", admin, policy_dispatch_body("lobby")), "200")
+        pump_webrtc_and_agents(mut d, policy_now_ms())
+        assert d.conns[0].pending_offers.len() == 1
+        let job = d.conns[0].pending_offers[0].dispatch_id.clone()
+        policy_accept_offer(mut d, 0, job)
+
+        // The host has not noticed that the first socket died. A resume may name any
+        // session ID, but it must not end, join or take over a session.
+        let resumed = policy_dial(mut d, policy_token(guest), "&reconnect=1&sid=PA_policy_2")
+        let (status, first) = policy_answer(resumed)
+        assert status == "101"
+        assert first == .Some(.Leave(LkLeaveRequest { can_reconnect: true, reason: 6u32, action: 2u32 }))
+        assert d.conns.len() == 4 && d.host.participants_active == 3
+        for c in d.conns { assert !c.closed }
+        assert d.conns[2].sub_tracks.len() == 1 && d.conns[2].sub_tracks[0].active
+
+        // A forged token learns nothing about the session.
+        let forged = policy_dial(mut d, "${policy_token(guest)[..20]}x.y.z", "&reconnect=1")
+        let (denied, nothing) = policy_answer(forged)
+        assert denied == "401" && nothing.is_none()
+
+        // The full join that follows replaces only the caller's own session.
+        let rejoined = policy_dial(mut d, policy_token(guest), "")
+        let (accepted, second) = policy_answer(rejoined)
+        assert accepted == "101"
+        assert second is .Some(.Join(_))
+        assert d.conns.len() == 4 && d.host.participants_active == 3
+        assert d.conns[1].identity == "bot" && d.conns[1].participant_sid == "PA_policy_2"
+        assert d.conns[2].tenant_id == "south" && d.conns[2].participant_sid == "PA_policy_3"
+        assert d.conns[3].identity == "guest" && d.conns[3].joined_room
+        assert d.conns[0].active_jobs.len() == 1 && d.conns[0].active_jobs[0].dispatch_id == job
+        let jobs = d.host.dispatches.list_dispatches("north", "lobby")
+        assert jobs.len() == 1 && jobs[0].state == .Accepted
+        for fd in [resumed, forged, rejoined] { clients.push(fd) }
+        policy_shutdown(mut d, clients)
+    }
+}

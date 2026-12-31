@@ -1,0 +1,546 @@
+// Offline tests for the native inbox. Visitors publish over real in-memory DTLS, SRTP and SCTP,
+// and everything passes through the host's own step. No test waits on a clock.
+namespace bloodkit_runtime
+
+// A room for four with a dispatched native job for "visitor", and the job once claimed.
+priv fn ni_room(mut d: BloodKitDaemon, room: str) -> Option<NativeDemoJob> needs { NativeWebRtc, NativeNet } {
+    let limits = RoomLimits { max_participants: 4, ..default_room_limits() }
+    if !d.host.rooms.create_room("demo", room, limits, nk_now_ms()) { return .None }
+    let _ = nk_create_dispatch(mut d, "demo", room, "demo-frontdesk-preview", "visitor", nk_now_ms())
+    np_tick(mut d, nk_now_ms())
+    d.native_demo_job_for_room("demo", room)
+}
+
+// Join under a sid no other session has, as the host assigns them, and open a publisher transport.
+priv fn ni_join(mut d: BloodKitDaemon, idx: u64, tenant_id: str, identity: str, room: str, sid: str) -> Option<WebRtcSession> needs { NativeWebRtc, NativeNet } {
+    np_join(mut d, idx, tenant_id, identity, room, nk_now_ms())
+    if !d.conns[idx].joined_room { return .None }
+    d.conns[idx].participant_sid = sid.clone()
+    ks_connect_publisher(mut d, idx)
+}
+
+priv fn ni_microphone(mut d: BloodKitDaemon, idx: u64) needs { NativeWebRtc, NativeNet } {
+    ks_request(mut d, idx, .AddTrack(LkAddTrackRequest { cid: "mic", name: "mic", source: 2u32 }))
+}
+
+// Hand packets to the host's transport without pumping it.
+priv fn ni_send(d: BloodKitDaemon, idx: u64, peer: WebRtcSession, pkt: LkDataPacket, reliable: bool) needs { NativeWebRtc } {
+    let wire = encode_data_packet(pkt)
+    assert peer.send_dc(wire.view_of(), reliable).is_some()
+    let .Some(server) = d.conns[idx].pub_rtc else { assert false; return }
+    for _ in 0..4 { ks_shuttle(server, peer) }
+}
+
+priv fn ni_speak(d: BloodKitDaemon, idx: u64, peer: WebRtcSession, seq: u16, codec: AudioCodec, move payload: Vec<u8>) needs { NativeWebRtc } {
+    let frame = RtpFrame {
+        payload_type: if codec == .Red { red_payload_type() } else { opus_payload_type() },
+        sequence_number: seq, timestamp: seq.to_u32() * 960u32, ssrc: 7u32, marker: false, codec, payload,
+        playout_delay_min_ms: .None, playout_delay_max_ms: .None,
+    }
+    let .Some(wire) = marshal_rtp(frame, 0u8) else { assert false; return }
+    assert peer.send_rtp(wire.view_of()).is_some()
+    let .Some(server) = d.conns[idx].pub_rtc else { assert false; return }
+    ks_shuttle(server, peer)
+}
+
+// A whole host step. It uses the real clock, so every room must be occupied by then.
+priv fn ni_step(mut d: BloodKitDaemon) needs { NativeCrypto, NativeWebRtc, NativeNet } { d.step(0) }
+
+priv fn ni_chunk(mark: u8) -> LkDataPacket {
+    LkDataPacket { raw_oneof_field: 14u32, raw_oneof_bytes: [mark] }
+}
+
+priv fn ni_user(topic: str, text: str) -> LkUserPacket {
+    LkUserPacket { topic: topic.clone(), payload: std.bytes.of_str(text) }
+}
+
+priv fn ni_inbox(d: BloodKitDaemon, dispatch_id: str) -> Option<u64> {
+    d.native_inboxes.find_index { b => b.dispatch_id == dispatch_id }
+}
+
+@derive(Copy, std.Eq)
+priv enum NiOutcome { Received, Overflowed, Ended }
+
+priv struct NiRead {
+    outcome: NiOutcome,
+    visitor_sid: str = "",
+    data: Vec<LkDataPacket> = [],
+    audio: Vec<RtpFrame> = [],
+}
+
+// Empty the job's inbox, as a driver does.
+priv fn ni_read(mut d: BloodKitDaemon, dispatch_id: str) -> NiRead {
+    let .Some(at) = ni_inbox(d, dispatch_id) else { return NiRead { outcome: .Ended } }
+    let visitor_sid = d.native_inboxes[at].visitor_sid.clone()
+    match std.mem.replace(mut d.native_inboxes[at].input, .Received(NativeBatch {})) {
+        .Overflowed => NiRead { outcome: .Overflowed, visitor_sid },
+        .Received(batch) => {
+            let read = NiRead { outcome: .Received, visitor_sid, audio: batch.audio.clone() }
+            for msg in batch.data {
+                let .Some(packet) = decode_data_packet(msg.data.view_of()) else { assert false; continue }
+                assert msg.reliable == (packet.kind == 0u32)
+                read.data.push(packet)
+            }
+            read
+        },
+    }
+}
+
+priv fn ni_take(mut d: BloodKitDaemon, active: NativeDemoJob) -> NiRead {
+    let read = ni_read(mut d, active.job.dispatch_id)
+    assert read.outcome == .Received
+    read
+}
+
+priv fn ni_marks(read: NiRead) -> Vec<u8> {
+    [p.raw_oneof_bytes[0] for p in read.data]
+}
+
+// How many messages and frames wait, or .None after an overflow.
+priv fn ni_waiting(d: BloodKitDaemon, active: NativeDemoJob) -> Option<(u64, u64)> {
+    let .Some(at) = ni_inbox(d, active.job.dispatch_id) else { return .None }
+    match d.native_inboxes[at].input {
+        .Received(batch) => .Some((batch.data.len(), batch.audio.len())),
+        .Overflowed => .None,
+    }
+}
+
+test "native inbox: visitor chat, RPC and control arrive in order under the transport's identity" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let clients: Vec<i32> = []
+        let .Some(d) = np_setup(mut clients, 1) else { assert false; return }
+        let .Some(active) = ni_room(mut d, "call") else { assert false; return }
+        let .Some(peer) = ni_join(mut d, 0, "demo", "visitor", "call", "PA_first") else { assert false; return }
+
+        let chat = ks_header(["lk.chat"])
+        ni_send(d, 0, peer, LkDataPacket {
+            kind: 1u32, participant_identity: "guide-call", participant_sid: "PA_forged",
+            raw_oneof_field: 13u32, raw_oneof_bytes: chat.clone(),
+        }, true)
+        ni_send(d, 0, peer, LkDataPacket {
+            destination_identities: ["guide-call"], raw_oneof_field: 12u32, raw_oneof_bytes: [10u8, 1u8, 120u8],
+        }, true)
+        let stop = ni_user("concierge.control", "{\"type\":\"stop\",\"epoch\":3}")
+        stop.participant_identity = "guide-call"
+        stop.participant_sid = "PA_forged"
+        ni_send(d, 0, peer, LkDataPacket { user: .Some(stop) }, true)
+        // Claims to be reliable, on the lossy channel.
+        ni_send(d, 0, peer, ni_chunk(9u8), false)
+        ni_step(mut d)
+
+        let batch = ni_take(mut d, active)
+        assert batch.visitor_sid == "PA_first" && batch.audio.is_empty()
+        assert batch.data.len() == 4
+        for packet in batch.data {
+            assert packet.participant_identity == "visitor" && packet.participant_sid == "PA_first"
+        }
+        assert [p.kind for p in batch.data] == [0u32, 0u32, 0u32, 1u32]
+        assert batch.data[0].raw_oneof_field == 13u32 && batch.data[0].raw_oneof_bytes == chat
+        assert batch.data[1].raw_oneof_field == 12u32 && batch.data[1].raw_oneof_bytes == [10u8, 1u8, 120u8]
+        let .Some(control) = batch.data[2].user else { assert false; return }
+        assert control.topic == "concierge.control"
+        assert control.payload == std.bytes.of_str("{\"type\":\"stop\",\"epoch\":3}")
+        assert control.participant_identity == "visitor" && control.participant_sid == "PA_first"
+
+        // Taken once.
+        assert ni_take(mut d, active).data.is_empty()
+        assert d.conns[0].pending_dc_out.is_empty()
+        peer.close()
+        nk_close(mut d, clients)
+    }
+}
+
+test "native inbox: an undeclared source or a mix of tab audio and microphone is never transcribed" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let clients: Vec<i32> = []
+        let .Some(d) = np_setup(mut clients, 1) else { assert false; return }
+        let .Some(active) = ni_room(mut d, "call") else { assert false; return }
+        let .Some(peer) = ni_join(mut d, 0, "demo", "visitor", "call", "PA_first") else { assert false; return }
+
+        // Nothing is heard before a track is approved, or from a track that is no microphone.
+        ni_speak(d, 0, peer, 1u16, .Opus, move [0xf8u8, 1u8])
+        ni_step(mut d)
+        ks_request(mut d, 0, .AddTrack(LkAddTrackRequest { cid: "tab", name: "tab", source: 4u32 }))
+        ni_speak(d, 0, peer, 2u16, .Opus, move [0xf8u8, 2u8])
+        ni_step(mut d)
+        assert ni_take(mut d, active).audio.is_empty()
+
+        ni_microphone(mut d, 0)
+        // RTP has no track identifier here. A mic declaration must not admit tab audio.
+        ni_speak(d, 0, peer, 3u16, .Opus, move [0xf8u8, 3u8])
+        ni_step(mut d)
+        assert ni_take(mut d, active).audio.is_empty()
+        peer.close()
+        nk_close(mut d, clients)
+    }
+}
+
+test "native inbox: microphone Opus and RED arrive as Opus, with a lost packet recovered" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let clients: Vec<i32> = []
+        let .Some(d) = np_setup(mut clients, 1) else { assert false; return }
+        let .Some(active) = ni_room(mut d, "call") else { assert false; return }
+        let .Some(peer) = ni_join(mut d, 0, "demo", "visitor", "call", "PA_first") else { assert false; return }
+
+        ni_microphone(mut d, 0)
+        ni_speak(d, 0, peer, 3u16, .Opus, move [0xf8u8, 3u8])
+        // The visitor's browser switches to RED. Packet 5 is lost, and packet 6 carries it.
+        ni_speak(d, 0, peer, 4u16, .Red, move [opus_payload_type(), 0xf8u8, 4u8])
+        let .Some(header) = bloodkit.red_header(opus_payload_type(), 960u16, 2u16) else { assert false; return }
+        let red = std.bytes.Bytes.new()
+        red.push_bytes(header)
+        red.push_byte(opus_payload_type())
+        red.push_bytes([0xf8u8, 5u8])
+        red.push_bytes([0xf8u8, 6u8])
+        ni_speak(d, 0, peer, 6u16, .Red, move red.into_vec())
+        ni_step(mut d)
+
+        let batch = ni_take(mut d, active)
+        assert batch.visitor_sid == "PA_first" && batch.data.is_empty()
+        assert [f.sequence_number for f in batch.audio] == [3u16, 4u16, 5u16, 6u16]
+        for frame in batch.audio {
+            assert frame.codec == .Opus && frame.payload_type == opus_payload_type() && frame.ssrc == 7u32
+            assert frame.timestamp == frame.sequence_number.to_u32() * 960u32
+            assert frame.payload == [0xf8u8, frame.sequence_number.to_u8()]
+        }
+        assert ni_take(mut d, active).audio.is_empty()
+        peer.close()
+        nk_close(mut d, clients)
+    }
+}
+
+test "native inbox: only the job's visitor is heard, not other members, rooms or tenants" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let clients: Vec<i32> = []
+        let .Some(d) = np_setup(mut clients, 5) else { assert false; return }
+        let .Some(active) = ni_room(mut d, "call") else { assert false; return }
+        let .Some(other) = ni_room(mut d, "other") else { assert false; return }
+        let .Some(visitor) = ni_join(mut d, 0, "demo", "visitor", "call", "PA_call") else { assert false; return }
+        let .Some(guest) = ni_join(mut d, 1, "demo", "guest", "call", "PA_guest") else { assert false; return }
+        let .Some(next_door) = ni_join(mut d, 2, "demo", "visitor", "other", "PA_other") else { assert false; return }
+        let .Some(foreign) = ni_join(mut d, 3, "bravo", "visitor", "call", "PA_bravo") else { assert false; return }
+        np_join(mut d, 4, "bravo", "bravo-worker", "call", nk_now_ms())
+        np_tick(mut d, nk_now_ms())
+        assert d.native_participant_joined(active) && d.native_participant_joined(other)
+
+        for idx in 0u64..4 { ni_microphone(mut d, idx) }
+        let peers = [visitor, guest, next_door, foreign]
+        for idx in 0u64..4 {
+            ni_send(d, idx, peers[idx], ni_chunk((10 + idx).to_u8()), true)
+            ni_speak(d, idx, peers[idx], (10 + idx).to_u16(), .Opus, move [0xf8u8, 1u8])
+        }
+        ni_step(mut d)
+        let heard = ni_take(mut d, active)
+        assert heard.visitor_sid == "PA_call" && ni_marks(heard) == [10u8]
+        assert [f.sequence_number for f in heard.audio] == [10u16]
+        let heard_next_door = ni_take(mut d, other)
+        assert heard_next_door.visitor_sid == "PA_other" && ni_marks(heard_next_door) == [12u8]
+        assert [f.sequence_number for f in heard_next_door.audio] == [12u16]
+
+        // External sessions still get their packets, and the other tenant has no inbox.
+        assert d.conns[4].pending_dc_out.len() == 1 && d.native_inboxes.len() == 2
+        assert d.conns[1].pending_dc_out.len() == 1
+
+        // An agent credential is never the visitor, even under the visitor's identity.
+        let .Some(held) = d.conns[0].claims else { assert false; return }
+        let claims = held.clone()
+        claims.grant.agent = true
+        d.conns[0].claims = .Some(claims)
+        ni_send(d, 0, visitor, ni_chunk(20u8), true)
+        ni_step(mut d)
+        assert ni_take(mut d, active).data.is_empty()
+        for peer in peers { peer.close() }
+        nk_close(mut d, clients)
+    }
+}
+
+test "native inbox: destinations, topics and grants are honoured" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let clients: Vec<i32> = []
+        let .Some(d) = np_setup(mut clients, 2) else { assert false; return }
+        let .Some(active) = ni_room(mut d, "call") else { assert false; return }
+        let .Some(peer) = ni_join(mut d, 0, "demo", "visitor", "call", "PA_first") else { assert false; return }
+        np_join(mut d, 1, "demo", "guest", "call", nk_now_ms())
+
+        // Addressed to someone else, by any of the three routes, or on an unknown topic.
+        let to_guest = ni_chunk(1u8)
+        to_guest.destination_identities = ["guest"]
+        let guest_user = ni_user("lk.chat", "for guest")
+        guest_user.destination_identities = ["guest"]
+        let guest_sid = ni_user("lk.chat", "for guest")
+        guest_sid.destination_sids = [d.conns[1].participant_sid.clone()]
+        ni_send(d, 0, peer, to_guest, true)
+        ni_send(d, 0, peer, LkDataPacket { user: .Some(guest_user) }, true)
+        ni_send(d, 0, peer, LkDataPacket { user: .Some(guest_sid) }, true)
+        ni_send(d, 0, peer, LkDataPacket { user: .Some(ni_user("unknown.topic", "x")) }, true)
+        ni_step(mut d)
+        assert ni_take(mut d, active).data.is_empty()
+        assert d.conns[1].pending_dc_out.len() == 3
+
+        // Addressed to Demo by identity or by sid.
+        let to_demo = ni_chunk(2u8)
+        to_demo.destination_identities = ["guest", "guide-call"]
+        let demo_sid = ni_user("lk.chat", "for demo")
+        demo_sid.destination_sids = [active.participant_sid.clone()]
+        ni_send(d, 0, peer, to_demo, true)
+        ni_send(d, 0, peer, LkDataPacket { user: .Some(demo_sid) }, true)
+        ni_step(mut d)
+        assert ni_take(mut d, active).data.len() == 2
+
+        let .Some(held) = d.conns[0].claims else { assert false; return }
+        let claims = held.clone()
+        claims.grant.can_publish_data = false
+        d.conns[0].claims = .Some(claims)
+        ni_send(d, 0, peer, ni_chunk(3u8), true)
+        ni_step(mut d)
+        assert ni_take(mut d, active).data.is_empty()
+        peer.close()
+        nk_close(mut d, clients)
+    }
+}
+
+test "native inbox: reliable overflow ends the visitor's session and is reported once" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let clients: Vec<i32> = []
+        let .Some(d) = np_setup(mut clients, 2) else { assert false; return }
+        let .Some(active) = ni_room(mut d, "call") else { assert false; return }
+        let .Some(peer) = ni_join(mut d, 0, "demo", "visitor", "call", "PA_first") else { assert false; return }
+
+        // One lossy message gives way, so 128 reliable ones fit.
+        ni_send(d, 0, peer, ni_chunk(200u8), false)
+        for n in 0..128 {
+            ni_send(d, 0, peer, ni_chunk(n.to_u8()), true)
+            if n % 32 == 31 { ni_step(mut d) }
+        }
+        ni_step(mut d)
+        assert !d.conns[0].closed && ni_waiting(d, active) == .Some((128, 0))
+        // A lossy one that does not fit is only dropped.
+        ni_send(d, 0, peer, ni_chunk(201u8), false)
+        ni_step(mut d)
+        assert !d.conns[0].closed && ni_waiting(d, active) == .Some((128, 0))
+
+        // The message after the lost one must not slip through behind the gap.
+        ni_send(d, 0, peer, ni_chunk(128u8), true)
+        ni_send(d, 0, peer, ni_chunk(129u8), true)
+        ni_step(mut d)
+        assert d.conns.len() == 1 && d.conns[0].phase == .HttpReading
+        let leaves = do_leaves(clients[0])
+        assert leaves.len() == 1 && leaves[0].can_reconnect && leaves[0].action == 2u32
+
+        // The loss outlives the session, until the driver has read it.
+        ni_step(mut d)
+        assert ni_waiting(d, active).is_none()
+        assert ni_read(mut d, active.job.dispatch_id).outcome == .Overflowed
+        let .Some(again) = ni_join(mut d, 0, "demo", "visitor", "call", "PA_second") else { assert false; return }
+        ni_send(d, 0, again, ni_chunk(7u8), true)
+        ni_step(mut d)
+        let read = ni_take(mut d, active)
+        assert read.visitor_sid == "PA_second" && ni_marks(read) == [7u8]
+        peer.close()
+        again.close()
+        nk_close(mut d, clients)
+    }
+}
+
+test "native inbox: an unread overflow refuses the next session's reliable messages too" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let clients: Vec<i32> = []
+        let .Some(d) = np_setup(mut clients, 1) else { assert false; return }
+        let .Some(active) = ni_room(mut d, "call") else { assert false; return }
+        let .Some(peer) = ni_join(mut d, 0, "demo", "visitor", "call", "PA_first") else { assert false; return }
+        ni_microphone(mut d, 0)
+        ni_step(mut d)
+        let .Some(at) = ni_inbox(d, active.job.dispatch_id) else { assert false; return }
+        d.native_inboxes[at].input = .Overflowed
+        ni_send(d, 0, peer, ni_chunk(1u8), false)
+        ni_speak(d, 0, peer, 1u16, .Opus, move [0xf8u8, 1u8])
+        ni_step(mut d)
+        assert d.conns.len() == 1 && ni_waiting(d, active).is_none()
+        ni_send(d, 0, peer, ni_chunk(2u8), true)
+        ni_step(mut d)
+        assert d.conns.is_empty() && ni_waiting(d, active).is_none()
+        peer.close()
+        nk_close(mut d, clients)
+    }
+}
+
+test "native inbox: audio overflow keeps the newest frames and the session" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let clients: Vec<i32> = []
+        let .Some(d) = np_setup(mut clients, 1) else { assert false; return }
+        let .Some(active) = ni_room(mut d, "call") else { assert false; return }
+        let .Some(peer) = ni_join(mut d, 0, "demo", "visitor", "call", "PA_first") else { assert false; return }
+        ni_microphone(mut d, 0)
+        ni_send(d, 0, peer, ni_chunk(1u8), true)
+        for n in 0..70 {
+            ni_speak(d, 0, peer, (100 + n).to_u16(), .Opus, move [0xf8u8, 1u8])
+            if n % 10 == 9 { ni_step(mut d) }
+        }
+        assert !d.conns[0].closed
+        let batch = ni_take(mut d, active)
+        assert ni_marks(batch) == [1u8]
+        assert [f.sequence_number for f in batch.audio] == [(106 + n).to_u16() for n in 0..64]
+        peer.close()
+        nk_close(mut d, clients)
+    }
+}
+
+test "native inbox: the driver sees the voice state in the visitor's token" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        for (attr, on) in [(Option<str>.None, true), (.Some("on"), true), (.Some("off"), false)] {
+            let clients: Vec<i32> = []
+            let .Some(d) = np_setup(mut clients, 1) else { assert false; return }
+            let .Some(active) = ni_room(mut d, "call") else { assert false; return }
+            let .Some(peer) = ni_join(mut d, 0, "demo", "visitor", "call", "PA_first") else { assert false; return }
+            let .Some(claims) = d.conns[0].claims.clone() else { assert false; return }
+            claims.voice_attr = attr.clone()
+            d.conns[0].claims = .Some(claims)
+            ni_step(mut d)
+            let .Some(at) = ni_inbox(d, active.job.dispatch_id) else { assert false; return }
+            assert d.native_inboxes[at].visitor_sid == "PA_first" && d.native_inboxes[at].token_voice_on == on
+            peer.close()
+            nk_close(mut d, clients)
+        }
+    }
+}
+
+test "native inbox: nothing from an ended session is delivered, whoever comes next" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        // The visitor leaves, or a second session replaces the first one.
+        for replaced in [false, true] {
+            let clients: Vec<i32> = []
+            let .Some(d) = np_setup(mut clients, 2) else { assert false; return }
+            let .Some(active) = ni_room(mut d, "call") else { assert false; return }
+            let .Some(first) = ni_join(mut d, 0, "demo", "visitor", "call", "PA_first") else { assert false; return }
+            ni_microphone(mut d, 0)
+            ni_send(d, 0, first, ni_chunk(1u8), true)
+            ni_speak(d, 0, first, 1u16, .Opus, move [0xf8u8, 1u8])
+            ni_step(mut d)
+            assert ni_waiting(d, active) == .Some((1, 1))
+
+            // Still in the transport when the session ends.
+            ni_send(d, 0, first, ni_chunk(2u8), true)
+            let next = 1u64
+            if !replaced {
+                d.conns[0].closed = true
+                ni_step(mut d)
+                assert ni_waiting(d, active) == .Some((0, 0))
+                next = 0u64
+            }
+            let .Some(second) = ni_join(mut d, next, "demo", "visitor", "call", "PA_second") else { assert false; return }
+            if replaced {
+                // The new session has sent nothing yet, and the old one still waits for cleanup.
+                assert d.conns[0].closed
+                ni_step(mut d)
+                next = 0u64
+                let quiet = ni_take(mut d, active)
+                assert quiet.visitor_sid == "PA_second" && quiet.data.is_empty() && quiet.audio.is_empty()
+            }
+            ni_send(d, next, second, ni_chunk(3u8), true)
+            ni_step(mut d)
+            let batch = ni_take(mut d, active)
+            assert batch.visitor_sid == "PA_second" && ni_marks(batch) == [3u8] && batch.audio.is_empty()
+            first.close()
+            second.close()
+            nk_close(mut d, clients)
+        }
+    }
+}
+
+test "native inbox: an ended job frees its inbox, and the room's next job starts empty" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let clients: Vec<i32> = []
+        let .Some(d) = np_setup(mut clients, 1) else { assert false; return }
+        let .Some(active) = ni_room(mut d, "call") else { assert false; return }
+        let .Some(peer) = ni_join(mut d, 0, "demo", "visitor", "call", "PA_first") else { assert false; return }
+        ni_send(d, 0, peer, ni_chunk(1u8), true)
+        ni_step(mut d)
+        assert d.native_inboxes.len() == 1
+
+        assert d.end_native_participant(active.job.dispatch_id, nk_now_ms())
+        assert d.native_inboxes.is_empty()
+        // With no job held, visitor packets are kept for nobody.
+        ni_send(d, 0, peer, ni_chunk(2u8), true)
+        ni_step(mut d)
+        assert d.native_inboxes.is_empty()
+
+        let _ = nk_create_dispatch(mut d, "demo", "call", "demo-frontdesk-preview", "visitor", nk_now_ms())
+        ni_step(mut d)
+        let .Some(next) = d.native_demo_job_for_room("demo", "call") else { assert false; return }
+        assert next.job.dispatch_id != active.job.dispatch_id
+        ni_send(d, 0, peer, ni_chunk(3u8), true)
+        ni_step(mut d)
+        assert ni_marks(ni_take(mut d, next)) == [3u8]
+        assert ni_inbox(d, active.job.dispatch_id).is_none()
+
+        // Deleting the room ends the job too.
+        ni_send(d, 0, peer, ni_chunk(4u8), true)
+        ni_step(mut d)
+        assert d.host.rooms.delete_room("demo", "call")
+        ni_step(mut d)
+        assert d.native_inboxes.is_empty()
+        peer.close()
+        nk_close(mut d, clients)
+    }
+}
+
+test "native inbox: a client session holding Demo's identity gets the packets instead" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let clients: Vec<i32> = []
+        let .Some(d) = np_setup(mut clients, 2) else { assert false; return }
+        let .Some(active) = ni_room(mut d, "call") else { assert false; return }
+        np_join(mut d, 1, "demo", "guide-call", "call", nk_now_ms())
+        let .Some(peer) = ni_join(mut d, 0, "demo", "visitor", "call", "PA_first") else { assert false; return }
+        ni_send(d, 0, peer, ni_chunk(1u8), true)
+        ni_step(mut d)
+        assert !d.native_participant_joined(active)
+        assert ni_take(mut d, active).data.is_empty()
+        assert d.conns[1].pending_dc_out.len() == 1
+        peer.close()
+        nk_close(mut d, clients)
+    }
+}
+
+test "native inbox: a JSON session cannot start a native provider call" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let .Some(NdCall { d, active, clients }) = nd_call() else { assert false; return }
+        assert native_listener(d, d.conns[0]).is_some()
+        d.conns[0].proto_mode = false
+        sync_native_inboxes(mut d)
+        assert ni_take(mut d, active).visitor_sid.is_empty()
+        nk_close(mut d, clients)
+    }
+}
+
+test "native inbox: removal revokes input before the socket closes" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let .Some(NdCall { d, active, clients }) = nd_call() else { assert false; return }
+        sync_native_inboxes(mut d)
+        assert !ni_take(mut d, active).visitor_sid.is_empty()
+        assert d.host.rooms.leave_participant("demo", "call", "visitor", nk_now_ms())
+        assert d.native_participant_joined(active) && !d.conns[0].closed
+        sync_native_inboxes(mut d)
+        assert ni_take(mut d, active).visitor_sid.is_empty()
+        nk_close(mut d, clients)
+    }
+}
+
+test "native inbox: transport overflow survives rejoin and is reported once" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let clients: Vec<i32> = []
+        let .Some(d) = np_setup(mut clients, 2) else { assert false; return }
+        let .Some(active) = ni_room(mut d, "call") else { assert false; return }
+        let .Some(peer) = ni_join(mut d, 0, "demo", "visitor", "call", "PA_first") else { assert false; return }
+        // Overflow the publisher transport, not the driver's own inbox.
+        for n in 0..129 { ni_send(d, 0, peer, ni_chunk(n.to_u8()), true) }
+        ni_step(mut d)
+        assert ni_take(mut d, active).data.len() == 64
+        ni_step(mut d)
+        let leaves = do_leaves(clients[0])
+        assert leaves.len() == 1 && leaves[0].can_reconnect
+        assert ni_read(mut d, active.job.dispatch_id).outcome == .Overflowed
+        assert ni_take(mut d, active).data.is_empty()
+        peer.close()
+        nk_close(mut d, clients)
+    }
+}

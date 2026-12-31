@@ -1,0 +1,29 @@
+namespace bloodkit_runtime
+
+test "publishers sharing an SSRC in separate rooms keep independent replay and RED history" {
+    let registry = ForwarderRegistry.new()
+    registry.subscribe("tenant", "east", listener("east-ear", .Red, 0))
+    registry.subscribe("tenant", "west", listener("west-ear", .Red, 0))
+
+    // media() uses SSRC 42. Both publishers also reuse the same RTP timeline.
+    let east = media(.Opus, 10, 960, opus_bytes(1))
+    let west = media(.Opus, 10, 960, opus_bytes(2))
+    let a = registry.forward_rtp("tenant", "east", "alice", east)
+    assert a.len() == 1 && a[0].subscriber_id == "east-ear"
+    assert registry.forward_rtp("tenant", "east", "alice", east).len() == 0
+    let b = registry.forward_rtp("tenant", "west", "bob", west)
+    assert b.len() == 1 && b[0].subscriber_id == "west-ear"
+    assert registry.forward_rtp("tenant", "west", "bob", west).len() == 0
+
+    // One four-byte redundant header and one primary header precede the two Opus blocks.
+    let next_a = registry.forward_rtp("tenant", "east", "alice", media(.Opus, 11, 1920, opus_bytes(3)))
+    let next_b = registry.forward_rtp("tenant", "west", "bob", media(.Opus, 11, 1920, opus_bytes(4)))
+    assert next_a.len() == 1 && next_a[0].subscriber_id == "east-ear"
+    assert next_b.len() == 1 && next_b[0].subscriber_id == "west-ear"
+    assert next_a[0].frame.codec == .Red && next_a[0].frame.payload.len() == 11
+    assert next_b[0].frame.codec == .Red && next_b[0].frame.payload.len() == 11
+    assert same_bytes(next_a[0].frame.payload[5..8], east.payload)
+    assert same_bytes(next_b[0].frame.payload[5..8], west.payload)
+    assert same_bytes(next_a[0].frame.payload[8..11], opus_bytes(3))
+    assert same_bytes(next_b[0].frame.payload[8..11], opus_bytes(4))
+}

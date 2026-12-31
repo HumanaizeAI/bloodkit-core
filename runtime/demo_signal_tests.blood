@@ -1,0 +1,280 @@
+// Offline tests for the two signals Demo's agents SDK relies on: track_subscribed to the
+// publisher, and the visitor's identity on transcription streams that an agent publishes.
+namespace bloodkit_runtime
+
+priv fn ks_now_ms() -> u64 { 1_700_000_000_000u64 }
+
+priv fn ks_join(mut d: BloodKitDaemon, identity: str, room: str, is_agent: bool) -> i32 needs { NativeCrypto, NativeWebRtc, NativeNet } {
+    let client = rr_attach_conn(mut d, rr_peer_claims(identity, room, is_agent), .RtcWs)
+    if client >= 0 { init_rtc_proto_session(mut d, d.conns.len() - 1, ks_now_ms()) }
+    client
+}
+
+priv fn ks_request(mut d: BloodKitDaemon, idx: u64, req: LkSignalRequest) needs { NativeWebRtc, NativeNet } {
+    let wire = encode_signal_request(req)
+    handle_rtc_proto_request(mut d, idx, wire.view_of(), ks_now_ms())
+}
+
+// Track sids reported to this client since the last call. A pong marks the end of what was
+// written, so nothing here waits on a timer.
+priv fn ks_reported(mut d: BloodKitDaemon, idx: u64, client: i32, mark: i64) -> Vec<str> needs { NativeWebRtc, NativeNet } {
+    ks_request(mut d, idx, .Ping(mark))
+    let sids: Vec<str> = []
+    let buf: Vec<u8> = []
+    while true {
+        while decode_ws_frame(buf.view_of()) is .Some((frame, consumed)) {
+            let rest = std.bytes.Bytes.new()
+            rest.push_bytes(buf.view_of()[consumed..])
+            buf = std.bytes.Bytes.into_vec(move rest)
+            match decode_signal_response(frame.payload.view_of()) {
+                .Some(.TrackSubscribed(sid)) => { sids.push(sid.clone()) },
+                .Some(.Pong(ts)) => { if ts == mark { return sids } },
+                _ => {},
+            }
+        }
+        let .Some(chunk) = net_read_chunk(client, 2000) else { assert false; return sids }
+        let more = std.bytes.Bytes.new()
+        more.push_bytes(buf.view_of())
+        more.push_bytes(chunk.view_of())
+        buf = std.bytes.Bytes.into_vec(move more)
+    }
+    sids
+}
+
+priv fn ks_answer(mids: Vec<str>, direction: str) -> LkSignalRequest {
+    let sdp = "v=0\r\na=ice-ufrag:peer\r\na=ice-pwd:abcdef012345678901234567\r\na=setup:active\r\na=fingerprint:sha-256 AA:BB\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=mid:0\r\n"
+    for mid in mids {
+        sdp = "${sdp}m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:$mid\r\na=$direction\r\na=rtpmap:111 opus/48000/2\r\n"
+    }
+    .Answer(LkSessionDescription { sdp_type: "answer", sdp: sdp })
+}
+
+// A host transport and its remote peer, with the DTLS handshake complete.
+priv fn ks_transport_pair() -> Option<(WebRtcSession, WebRtcSession)> needs { NativeWebRtc } {
+    let .Some(server) = webrtc_create_mem(false) else { return .None }
+    let .Some(peer) = webrtc_create_mem(true) else { return .None }
+    let .Some(server_fp) = server.local_fingerprint() else { return .None }
+    let .Some(peer_fp) = peer.local_fingerprint() else { return .None }
+    if !server.set_remote_fingerprint(peer_fp) || !peer.set_remote_fingerprint(server_fp) { return .None }
+    if !server.enable_sctp(5000u16, 5000u16) || !peer.enable_sctp(5000u16, 5000u16) { return .None }
+    if !rr_exchange_dtls(server, peer) { return .None }
+    .Some((server, peer))
+}
+
+priv fn ks_connect_subscriber(mut d: BloodKitDaemon, idx: u64) -> Option<WebRtcSession> needs { NativeWebRtc } {
+    let .Some((server, peer)) = ks_transport_pair() else { return .None }
+    if d.conns[idx].sub_rtc is .Some(old) { old.close() }
+    d.conns[idx].sub_rtc = .Some(server)
+    .Some(peer)
+}
+
+priv fn ks_shuttle(a: WebRtcSession, b: WebRtcSession) needs { NativeWebRtc } {
+    let _ = a.poll_transport()
+    let _ = b.poll_transport()
+    while a.pop_outbound() is .Some(pkt) { let _ = b.feed_datagram(pkt.view_of()) }
+    while b.pop_outbound() is .Some(pkt) { let _ = a.feed_datagram(pkt.view_of()) }
+}
+
+// Give the publisher a transport whose data channels are open.
+priv fn ks_connect_publisher(mut d: BloodKitDaemon, idx: u64) -> Option<WebRtcSession> needs { NativeWebRtc } {
+    let .Some((server, peer)) = ks_transport_pair() else { return .None }
+    for _ in 0..8 { ks_shuttle(server, peer) }
+    if !peer.open_datachannel("_reliable", true) || !peer.open_datachannel("_lossy", false) { return .None }
+    for _ in 0..64 {
+        ks_shuttle(server, peer)
+        if (server.dc_state() & 3) == 3 && (peer.dc_state() & 3) == 3 { break }
+    }
+    if (server.dc_state() & 3) != 3 || (peer.dc_state() & 3) != 3 { return .None }
+    if d.conns[idx].pub_rtc is .Some(old) { old.close() }
+    d.conns[idx].pub_rtc = .Some(server)
+    .Some(peer)
+}
+
+// Publish one packet from `from` and return what the host queued for `to`.
+priv fn ks_relay(mut d: BloodKitDaemon, from: u64, peer: WebRtcSession, to: u64, pkt: LkDataPacket) -> Option<LkDataPacket> needs { NativeWebRtc, NativeNet } {
+    let before = d.conns[to].pending_dc_out.len()
+    let wire = encode_data_packet(pkt)
+    if peer.send_dc(wire.view_of(), true).is_none() { return .None }
+    let .Some(server) = d.conns[from].pub_rtc else { return .None }
+    for _ in 0..16 { ks_shuttle(server, peer) }
+    pump_webrtc_and_agents(mut d, ks_now_ms())
+    if d.conns[to].pending_dc_out.len() != before + 1 { return .None }
+    decode_data_packet(d.conns[to].pending_dc_out[before].data.view_of())
+}
+
+// Both joined and the agent's track is published; who came first is the caller's choice.
+priv fn ks_check_reports(mut d: BloodKitDaemon, agent: u64, agent_fd: i32, visitor: u64, visitor_fd: i32) needs { NativeWebRtc, NativeNet } {
+    assert d.conns[visitor].sub_tracks.len() == 1
+    let mid = d.conns[visitor].sub_tracks[0].mid.clone()
+    let sid = d.conns[agent].published_tracks[0].sid.clone()
+
+    // An answer to an offer from before the track, or one that refuses it, is no subscription.
+    let .Some(peer) = ks_connect_subscriber(mut d, visitor) else { assert false; return }
+    ks_request(mut d, visitor, ks_answer([], "recvonly"))
+    pump_webrtc_and_agents(mut d, ks_now_ms())
+    ks_request(mut d, visitor, ks_answer([mid.clone()], "inactive"))
+    pump_webrtc_and_agents(mut d, ks_now_ms())
+    assert ks_reported(mut d, agent, agent_fd, 1i64).is_empty()
+
+    ks_request(mut d, visitor, ks_answer([mid.clone()], "recvonly"))
+    pump_webrtc_and_agents(mut d, ks_now_ms())
+    assert ks_reported(mut d, agent, agent_fd, 2i64) == [sid]
+
+    // Once per track: neither later pumps nor a renegotiation repeat it.
+    ks_request(mut d, visitor, ks_answer([mid], "recvonly"))
+    pump_webrtc_and_agents(mut d, ks_now_ms())
+    assert ks_reported(mut d, agent, agent_fd, 3i64).is_empty()
+    assert ks_reported(mut d, visitor, visitor_fd, 4i64).is_empty()
+    peer.close()
+}
+
+priv fn ks_close(mut d: BloodKitDaemon, clients: Vec<i32>) needs { NativeWebRtc, NativeNet } {
+    d.close_all()
+    NativeNet.close(d.listen_fd)
+    for fd in clients { NativeNet.close(fd) }
+}
+
+test "track_subscribed reaches the agent when the visitor joined before it published" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let .Some(d) = rr_test_daemon() else { assert false; return }
+        let visitor_fd = ks_join(mut d, "visitor", "call", false)
+        let agent_fd = ks_join(mut d, "guide", "call", true)
+        ks_request(mut d, 1, .AddTrack(LkAddTrackRequest { cid: "voice", name: "voice", source: 2u32 }))
+        ks_check_reports(mut d, 1, agent_fd, 0, visitor_fd)
+        ks_close(mut d, [visitor_fd, agent_fd])
+    }
+}
+
+test "track_subscribed reaches the agent when it published before the visitor joined" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let .Some(d) = rr_test_daemon() else { assert false; return }
+        let agent_fd = ks_join(mut d, "guide", "call", true)
+        ks_request(mut d, 0, .AddTrack(LkAddTrackRequest { cid: "voice", name: "voice", source: 2u32 }))
+        let visitor_fd = ks_join(mut d, "visitor", "call", false)
+        ks_check_reports(mut d, 0, agent_fd, 1, visitor_fd)
+        ks_close(mut d, [visitor_fd, agent_fd])
+    }
+}
+
+test "track_subscribed names only the accepted track, and a visitor who rejoins does not repeat it" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let .Some(d) = rr_test_daemon() else { assert false; return }
+        let agent_fd = ks_join(mut d, "guide", "call", true)
+        for cid in ["voice", "music"] {
+            ks_request(mut d, 0, .AddTrack(LkAddTrackRequest { cid: cid.clone(), name: cid.clone(), source: 2u32 }))
+        }
+        let visitor_fd = ks_join(mut d, "visitor", "call", false)
+        assert d.conns[0].published_tracks.len() == 2 && d.conns[1].sub_tracks.len() == 2
+        let accepted = d.conns[1].sub_tracks[1].track_sid.clone()
+        let .Some(first) = ks_connect_subscriber(mut d, 1) else { assert false; return }
+        ks_request(mut d, 1, ks_answer([d.conns[1].sub_tracks[1].mid.clone()], "recvonly"))
+        pump_webrtc_and_agents(mut d, ks_now_ms())
+        assert ks_reported(mut d, 0, agent_fd, 1i64) == [accepted]
+
+        d.conns[1].closed = true
+        cleanup_closed_conns(mut d, ks_now_ms())
+        let again_fd = ks_join(mut d, "visitor", "call", false)
+        let idx = d.conns.len() - 1
+        let .Some(second) = ks_connect_subscriber(mut d, idx) else { assert false; return }
+        let mids: Vec<str> = []
+        for t in d.conns[idx].sub_tracks { mids.push(t.mid.clone()) }
+        assert mids.len() == 2
+        ks_request(mut d, idx, ks_answer(mids, "recvonly"))
+        pump_webrtc_and_agents(mut d, ks_now_ms())
+        assert ks_reported(mut d, 0, agent_fd, 2i64) == [d.conns[0].published_tracks[0].sid.clone()]
+        first.close()
+        second.close()
+        ks_close(mut d, [visitor_fd, again_fd, agent_fd])
+    }
+}
+
+test "track_subscribed waits for the subscriber's transport" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let .Some(d) = rr_test_daemon() else { assert false; return }
+        let visitor_fd = ks_join(mut d, "visitor", "call", false)
+        let agent_fd = ks_join(mut d, "guide", "call", true)
+        ks_request(mut d, 1, .AddTrack(LkAddTrackRequest { cid: "voice", name: "voice", source: 2u32 }))
+        ks_request(mut d, 0, ks_answer([d.conns[0].sub_tracks[0].mid.clone()], "recvonly"))
+        pump_webrtc_and_agents(mut d, ks_now_ms())
+        assert ks_reported(mut d, 1, agent_fd, 1i64).is_empty()
+
+        let .Some(peer) = ks_connect_subscriber(mut d, 0) else { assert false; return }
+        pump_webrtc_and_agents(mut d, ks_now_ms())
+        assert ks_reported(mut d, 1, agent_fd, 2i64) == [d.conns[1].published_tracks[0].sid.clone()]
+        peer.close()
+        ks_close(mut d, [visitor_fd, agent_fd])
+    }
+}
+
+priv fn ks_header(topics: Vec<str>) -> Vec<u8> {
+    let w = ProtoWriter.new()
+    w.write_string_field(1, "stream-1")
+    for topic in topics { w.write_string_field(3, topic) }
+    ProtoWriter.finish(move w)
+}
+
+test "only an agent's transcription header may name another participant of the same room" {
+    let tenants = TenantRegistry.new()
+    assert tenants.register(rr_test_tenant())
+    let rooms = RoomStore.new(tenants)
+    for room in ["call", "other"] { assert rooms.create_room("rec", room, default_room_limits(), ks_now_ms()) }
+    assert rooms.join_participant(rr_peer_claims("visitor", "call", false), "call", .Visitor, .Red, ks_now_ms())
+    assert rooms.join_participant(rr_peer_claims("guide", "call", true), "call", .Agent, .Red, ks_now_ms())
+    assert rooms.join_participant(rr_peer_claims("stranger", "other", false), "other", .Visitor, .Red, ks_now_ms())
+    let .Some(room) = rooms.get_room("rec", "call") else { assert false; return }
+    let speech = ks_header(["lk.transcription"])
+
+    assert packet_identity(room, "guide", "visitor", 13u32, speech.view_of()) == "visitor"
+    assert packet_identity(room, "guide", "guide", 13u32, speech.view_of()) == "guide"
+
+    // Absent, unknown and other-room identities.
+    for claimed in ["", "nobody", "stranger"] {
+        assert packet_identity(room, "guide", claimed, 13u32, speech.view_of()) == "guide"
+    }
+    // Other streams, a topic that is overridden later in the header, and malformed headers.
+    let headers: Vec<Vec<u8>> = [
+        ks_header(["lk.chat"]), ks_header([]), ks_header(["lk.transcription", "lk.chat"]),
+        ks_header(["lk.transcription.x"]), [26u8, 200u8, 1u8],
+    ]
+    for header in headers {
+        assert packet_identity(room, "guide", "visitor", 13u32, header.view_of()) == "guide"
+    }
+    // Chunks, trailers, RPC and every other packet kind.
+    for field in [3u32, 6u32, 7u32, 8u32, 9u32, 10u32, 11u32, 12u32, 14u32, 15u32, 18u32] {
+        assert packet_identity(room, "guide", "visitor", field, speech.view_of()) == "guide"
+    }
+    // A visitor can never speak as the agent.
+    assert packet_identity(room, "visitor", "guide", 13u32, speech.view_of()) == "visitor"
+}
+
+test "relayed transcription keeps the speaker, and every other packet carries its real sender" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let .Some(d) = rr_test_daemon() else { assert false; return }
+        let visitor_fd = ks_join(mut d, "visitor", "call", false)
+        let agent_fd = ks_join(mut d, "guide", "call", true)
+        let .Some(agent) = ks_connect_publisher(mut d, 1) else { assert false; return }
+        let .Some(visitor) = ks_connect_publisher(mut d, 0) else { assert false; return }
+        let speech = ks_header(["lk.transcription"])
+        let agent_sid = d.conns[1].participant_sid.clone()
+
+        let .Some(header) = ks_relay(mut d, 1, agent, 0, LkDataPacket {
+            participant_identity: "visitor", participant_sid: "PA_forged", raw_oneof_field: 13u32, raw_oneof_bytes: speech.clone(),
+        }) else { assert false; return }
+        assert header.participant_identity == "visitor" && header.participant_sid == agent_sid
+        assert header.raw_oneof_field == 13u32 && header.raw_oneof_bytes == speech
+
+        let .Some(chunk) = ks_relay(mut d, 1, agent, 0, LkDataPacket {
+            participant_identity: "visitor", raw_oneof_field: 14u32, raw_oneof_bytes: speech.clone(),
+        }) else { assert false; return }
+        assert chunk.participant_identity == "guide" && chunk.participant_sid == agent_sid
+
+        // A visitor cannot put words in the agent's mouth.
+        let .Some(forged) = ks_relay(mut d, 0, visitor, 1, LkDataPacket {
+            participant_identity: "guide", raw_oneof_field: 13u32, raw_oneof_bytes: speech,
+        }) else { assert false; return }
+        assert forged.participant_identity == "visitor"
+        agent.close()
+        visitor.close()
+        ks_close(mut d, [visitor_fd, agent_fd])
+    }
+}

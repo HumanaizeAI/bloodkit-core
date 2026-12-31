@@ -1,0 +1,238 @@
+// An in-process agent's seat in a room. It has no socket, so peers learn of it and of its
+// speaking track from here instead of from a client connection. Both native roles, Demo and
+// Aux, sit this way. The comments here and in the other native files say Demo for either.
+//
+// Demo is a member only while someone else is. A member keeps a room from expiring, so an
+// agent waiting alone for a visitor, or left behind by one, would hold the room forever.
+namespace bloodkit_runtime
+
+// Audio published as Demo must use this track. Both values follow from the job's
+// participant sid, so they are stable for the job and need no extra daemon state.
+@derive(std.Eq)
+pub struct NativeSpeakingTrack {
+    pub sid: str,
+    pub ssrc: u32,
+}
+
+// Well above the SSRCs the daemon hands to clients, which count up from 0x31000001.
+const NATIVE_SSRC_BASE: u64 = 0x4B000000
+const NATIVE_SSRC_SPAN: u64 = 0x1000000
+
+pub fn native_speaking_track(active: NativeDemoJob) -> Option<NativeSpeakingTrack> {
+    if !active.participant_sid.starts_with("PA_") { return .None }
+    let .Some(n) = parse_decimal_u64(active.participant_sid[3..]) else { return .None }
+    .Some(NativeSpeakingTrack {
+        sid: "TR_N$n",
+        ssrc: (NATIVE_SSRC_BASE + n % NATIVE_SSRC_SPAN).to_u32(),
+    })
+}
+
+// The same grants an external worker receives with its assignment.
+priv fn native_demo_claims(d: BloodKitDaemon, active: NativeDemoJob, now_ms: u64) -> Option<AuthClaims> {
+    if !is_native_agent(d.host, active.job.tenant_id, active.job.agent_name) { return .None }
+    for tenant in d.host.tenants.by_key.values_view() {
+        if tenant.tenant_id != active.job.tenant_id { continue }
+        return .Some(AuthClaims {
+            tenant_id: tenant.tenant_id.clone(),
+            api_key: tenant.api_key.clone(),
+            identity: active.job.agent_identity.clone(),
+            name: active.display_name.clone(),
+            exp: now_ms / 1000 + 300,
+            nbf: now_ms / 1000,
+            grant: VideoGrant {
+                room_join: true, room_create: false, room_list: false, room_admin: false,
+                room: active.job.room_name.clone(),
+                can_publish: true, can_subscribe: true, can_publish_data: true,
+                can_update_own_metadata: true, agent: true,
+            },
+            voice_attr: .Some("on"),
+        })
+    }
+    .None
+}
+
+priv fn native_participant_info(active: NativeDemoJob, track: NativeSpeakingTrack, state: u32) -> LkParticipantInfo {
+    LkParticipantInfo {
+        sid: active.participant_sid.clone(),
+        identity: active.job.agent_identity.clone(),
+        state,
+        tracks: [LkTrackInfo {
+            sid: track.sid.clone(),
+            track_type: 0u32, // AUDIO
+            name: "voice",
+            source: 2u32, // MICROPHONE
+            mime_type: "audio/opus",
+        }],
+        name: active.display_name.clone(),
+        version: if state == 3u32 { 4294967295u32 } else { 1u32 },
+        permission: .Some(LkParticipantPermission {
+            can_subscribe: true, can_publish: true, can_publish_data: true,
+            can_update_metadata: true, agent: true,
+        }),
+        is_publisher: true,
+        kind: 4u32, // AGENT
+        attributes: [("humanaize.voice", "on"), ("lk.agent.state", "listening")],
+    }
+}
+
+priv fn in_native_room(c: ClientConn, active: NativeDemoJob) -> bool {
+    c.joined_room && c.room_name == active.job.room_name && c.tenant_id == active.job.tenant_id
+}
+
+// The peer's live binding to Demo's track, once it has been told about Demo.
+priv fn native_binding(c: ClientConn, active: NativeDemoJob) -> Option<u64> {
+    c.sub_tracks.find_index { t => t.active && t.publisher_sid == active.participant_sid }
+}
+
+// Whether Demo holds its seat. A client session under the same identity is not Demo, and
+// must never be removed in its place.
+pub fn BloodKitDaemon.native_participant_joined(d: BloodKitDaemon, active: NativeDemoJob) -> bool {
+    let .Some(room) = d.host.rooms.get_room(active.job.tenant_id, active.job.room_name) else { return false }
+    if !room.participants.contains(active.job.agent_identity) { return false }
+    for c in d.conns {
+        if in_native_room(c, active) && c.identity == active.job.agent_identity { return false }
+    }
+    true
+}
+
+priv fn native_room_has_peer(d: BloodKitDaemon, active: NativeDemoJob) -> bool {
+    let .Some(room) = d.host.rooms.get_room(active.job.tenant_id, active.job.room_name) else { return false }
+    for identity in room.participants.keys_view() {
+        if identity != active.job.agent_identity { return true }
+    }
+    false
+}
+
+priv fn native_was_introduced(d: BloodKitDaemon, active: NativeDemoJob) -> bool {
+    for c in d.conns {
+        if in_native_room(c, active) && native_binding(c, active).is_some() { return true }
+    }
+    false
+}
+
+// Take Demo's seat for a job this daemon still holds. False if there is nobody to talk to,
+// the room is gone or full, or the identity is taken; a later call may succeed.
+pub fn BloodKitDaemon.join_native_participant(mut d: BloodKitDaemon, active: NativeDemoJob, now_ms: u64) -> bool {
+    let .Some(held) = d.native_demo_job_for_room(active.job.tenant_id, active.job.room_name) else { return false }
+    if held.participant_sid != active.participant_sid || native_speaking_track(active).is_none() { return false }
+    if !native_room_has_peer(d, active) { return false }
+    let .Some(claims) = native_demo_claims(d, active, now_ms) else { return false }
+    if !d.host.rooms.join_participant(claims, active.job.room_name, .Agent, .Opus, now_ms) { return false }
+    // Visitor audio then comes out of forward_rtp addressed to the agent identity.
+    d.host.forwarder.subscribe(active.job.tenant_id, active.job.room_name, SubscriberTrack {
+        subscriber_id: active.job.agent_identity.clone(),
+        codec: .Opus,
+        playout_ext_id: 0u8,
+        out_seq: 0u16,
+    })
+    true
+}
+
+// Announce Demo and offer its track to each subscriber that has not had it yet. A client must
+// answer its first offer before it gets another: a second one in flight breaks negotiation.
+priv fn introduce_native_participant(mut d: BloodKitDaemon, active: NativeDemoJob) needs { NativeWebRtc, NativeNet } {
+    let .Some(track) = native_speaking_track(active) else { return }
+    let j = 0u64
+    while j < d.conns.len() {
+        let waiting = !d.conns[j].closed && d.conns[j].phase == .RtcWs && d.conns[j].proto_mode
+            && in_native_room(d.conns[j], active) && may_subscribe(d.conns[j])
+            && !d.conns[j].sub_remote_ufrag.is_empty() && native_binding(d.conns[j], active).is_none()
+        if waiting {
+            let _ = send_signal_response(mut d.conns[j], .Update(LkParticipantUpdate {
+                participants: [native_participant_info(active, track, 2u32)],
+            }))
+            let mid = "${d.conns[j].sub_tracks.len() + 1}"
+            d.conns[j].sub_tracks.push(SubTrackBinding {
+                publisher_sid: active.participant_sid.clone(),
+                publisher_identity: active.job.agent_identity.clone(),
+                track_sid: track.sid.clone(),
+                mid,
+                out_ssrc: track.ssrc,
+                send_red: true,
+                active: true,
+                retransmit: new_retransmit_buffer(track.ssrc),
+            })
+            if build_sub_offer_for_conn(mut d.conns[j], d.host.node_ip) is .Some(sdp) {
+                let mids: Vec<(str, str)> = []
+                for t in d.conns[j].sub_tracks {
+                    if t.active { mids.push((t.mid.clone(), t.track_sid.clone())) }
+                }
+                let _ = send_signal_response(mut d.conns[j], .Offer(LkSessionDescription {
+                    sdp_type: "offer",
+                    sdp,
+                    id: d.conns[j].sub_sdp_ver.to_u32(),
+                    mid_to_track_id: mids,
+                }))
+            }
+        }
+        j += 1
+    }
+}
+
+// The client marks its initial handshake Ready. Subsequent participant
+// updates tell it when audio starts and when the visitor can answer.
+priv fn BloodKitDaemon.native_playback(mut d: BloodKitDaemon, active: NativeDemoJob, now_ms: u64) needs { NativeNet } {
+    let .Some(track) = native_speaking_track(active) else { return }
+    for idx in 0..d.conns.len() {
+        if d.conns[idx].closed || !in_native_room(d.conns[idx], active) { continue }
+        let .Some(at) = native_binding(d.conns[idx], active) else { continue }
+        let speaking = now_ms < d.conns[idx].sub_tracks[at].audible_until_ms
+        if d.conns[idx].sub_tracks[at].native_speaking == speaking { continue }
+        d.conns[idx].sub_tracks[at].native_speaking = speaking
+        let info = native_participant_info(active, track, 2u32)
+        if speaking { info.attributes = [("humanaize.voice", "on"), ("lk.agent.state", "speaking")] }
+        d.conns[idx].sub_tracks[at].native_version += 1
+        info.version = d.conns[idx].sub_tracks[at].native_version
+        let _ = send_signal_response(mut d.conns[idx], .Update(LkParticipantUpdate { participants: [move info] }))
+    }
+}
+
+// Give up Demo's seat and tell the peers that knew of it. Safe to repeat, and safe after the
+// room or the membership has already been removed. The job itself stays held.
+pub fn BloodKitDaemon.leave_native_participant(mut d: BloodKitDaemon, active: NativeDemoJob, now_ms: u64) -> bool needs { NativeNet } {
+    let joined = d.native_participant_joined(active)
+    let introduced = native_was_introduced(d, active)
+    if joined {
+        d.host.forwarder.remove_participant(active.job.tenant_id, active.job.room_name, active.job.agent_identity)
+        let _ = d.host.rooms.leave_participant(active.job.tenant_id, active.job.room_name, active.job.agent_identity, now_ms)
+    }
+    if introduced {
+        if native_speaking_track(active) is .Some(track) {
+            announce_departure(mut d, active.job.tenant_id, active.job.room_name, native_participant_info(active, track, 3u32))
+        }
+    }
+    joined || introduced
+}
+
+// Leave the room, then complete the job. Releasing the job alone would strand the member.
+pub fn BloodKitDaemon.end_native_participant(mut d: BloodKitDaemon, dispatch_id: str, now_ms: u64) -> bool needs { NativeNet } {
+    let ending: Option<NativeDemoJob> = .None
+    for active in d.native_demo_jobs {
+        if active.job.dispatch_id == dispatch_id { ending = .Some(active.clone()) }
+    }
+    let .Some(active) = ending else { return false }
+    let _ = d.leave_native_participant(active, now_ms)
+    d.release_native_demo_job(dispatch_id)
+}
+
+// Bring every held job's seat in line with its room. Call once per step, after stale jobs
+// have been ended. Does nothing unless a job is held, so other tenants are untouched.
+pub fn BloodKitDaemon.sync_native_participants(mut d: BloodKitDaemon, now_ms: u64) needs { NativeWebRtc, NativeNet } {
+    if d.native_demo_jobs.is_empty() { return }
+    let held: Vec<NativeDemoJob> = [active.clone() for active in d.native_demo_jobs]
+    for active in held {
+        if d.native_participant_joined(active) {
+            if native_room_has_peer(d, active) {
+                introduce_native_participant(mut d, active)
+                d.native_playback(active, now_ms)
+            } else {
+                let _ = d.leave_native_participant(active, now_ms)
+            }
+        } else if native_was_introduced(d, active) {
+            // Peers know Demo but its seat is gone: the customer removed it, so it stays out.
+            let _ = d.end_native_participant(active.job.dispatch_id, now_ms)
+        } else if d.join_native_participant(active, now_ms) {
+            introduce_native_participant(mut d, active)
+        }
+    }
+}

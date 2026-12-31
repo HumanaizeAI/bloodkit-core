@@ -1,0 +1,246 @@
+// Offline, clock-free tests for RTCP parsing, building and loss tracking.
+namespace bloodkit_runtime
+
+fn rtcp_same(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+fn rtcp_same_seqs(a: [u16], b: [u16]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+fn report_block(ssrc: u32, lost: i32) -> RtcpReportBlock {
+    RtcpReportBlock {
+        ssrc: ssrc, fraction_lost: 64, cumulative_lost: lost,
+        highest_seq: 0x00010002, jitter: 3, lsr: 4, dlsr: 5,
+    }
+}
+
+// Parse a datagram that must hold exactly one packet.
+fn only_packet(raw: [u8]) -> Vec<RtcpPacket> {
+    let .Some(packets) = parse_rtcp_compound(raw) else {
+        assert false
+        return []
+    }
+    assert packets.len() == 1
+    packets
+}
+
+test "rtcp demux separates RTCP from RTP payload types" {
+    for pt in [200u8, 201, 202, 203, 205, 206] {
+        assert is_rtcp_packet([0x80u8, pt, 0, 0])
+    }
+    // Opus and RED, with and without the marker bit.
+    for pt in [111u8, 63, 239, 191, 224] {
+        assert !is_rtcp_packet([0x80u8, pt, 0, 0])
+    }
+    assert !is_rtcp_packet([0x40u8, 200, 0, 0])
+    assert !is_rtcp_packet([0x80u8, 200, 0])
+}
+
+test "rtcp SR with a report block round-trips with exact wire bytes" {
+    let raw = marshal_rtcp_sr(RtcpSenderReport {
+        sender_ssrc: 0x01020304, ntp_sec: 0x05060708, ntp_frac: 0x090A0B0C,
+        rtp_timestamp: 0x0D0E0F10, packet_count: 17, octet_count: 18,
+        reports: [report_block(0xAABBCCDD, 2)],
+    })
+    let expected: Vec<u8> = [
+        0x81, 200, 0, 12, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+        0, 0, 0, 17, 0, 0, 0, 18, 0xAA, 0xBB, 0xCC, 0xDD, 64, 0, 0, 2,
+        0, 1, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0, 5,
+    ]
+    assert rtcp_same(raw, expected)
+    match only_packet(raw)[0] {
+        .Sr { report } => {
+            assert report.sender_ssrc == 0x01020304 && report.ntp_sec == 0x05060708
+            assert report.ntp_frac == 0x090A0B0C && report.rtp_timestamp == 0x0D0E0F10
+            assert report.packet_count == 17 && report.octet_count == 18
+            assert report.reports.len() == 1 && report.reports[0] == report_block(0xAABBCCDD, 2)
+        },
+        _ => { assert false },
+    }
+}
+
+test "rtcp RR keeps the sign of 24-bit cumulative loss" {
+    let reports: Vec<RtcpReportBlock> = [
+        report_block(1, -1), report_block(2, 8388607), report_block(3, -8388608),
+        report_block(4, 2000000000), report_block(5, -2000000000),
+    ]
+    let raw = marshal_rtcp_rr(RtcpReceiverReport { sender_ssrc: 9, reports: reports })
+    assert raw[13] == 0xFF && raw[14] == 0xFF && raw[15] == 0xFF
+    match only_packet(raw)[0] {
+        .Rr { report } => {
+            assert report.sender_ssrc == 9 && report.reports.len() == 5
+            assert report.reports[0].cumulative_lost == -1
+            assert report.reports[1].cumulative_lost == 8388607
+            assert report.reports[2].cumulative_lost == -8388608
+            assert report.reports[3].cumulative_lost == 8388607
+            assert report.reports[4].cumulative_lost == -8388608
+        },
+        _ => { assert false },
+    }
+}
+
+test "rtcp NACK packs PID and BLP across sequence rollover" {
+    let raw = marshal_rtcp_nack(RtcpNack {
+        sender_ssrc: 1, media_ssrc: 2, missing_seqs: [5, 0, 65535, 1, 0],
+    })
+    // PID 65535 with bits 0 (seq 0), 1 (seq 1) and 5 (seq 5).
+    let expected: Vec<u8> = [0x81, 205, 0, 3, 0, 0, 0, 1, 0, 0, 0, 2, 0xFF, 0xFF, 0x00, 0x23]
+    assert rtcp_same(raw, expected)
+    match only_packet(raw)[0] {
+        .Nack { nack } => {
+            assert nack.sender_ssrc == 1 && nack.media_ssrc == 2
+            assert rtcp_same_seqs(nack.missing_seqs, [65535u16, 0, 1, 5])
+        },
+        _ => { assert false },
+    }
+
+    // Offset 16 fits the last BLP bit; offset 17 needs a second entry.
+    let two = marshal_rtcp_nack(RtcpNack { sender_ssrc: 1, media_ssrc: 2, missing_seqs: [10, 26, 27] })
+    assert two.len() == 20 && two[3] == 4 && two[14] == 0x80 && two[15] == 0 && two[17] == 27
+    match only_packet(two)[0] {
+        .Nack { nack } => { assert rtcp_same_seqs(nack.missing_seqs, [10u16, 26, 27]) },
+        _ => { assert false },
+    }
+
+    assert marshal_rtcp_nack(RtcpNack { sender_ssrc: 1, media_ssrc: 2, missing_seqs: [] }).is_empty()
+}
+
+test "rtcp PLI and BYE round-trip" {
+    let pli = marshal_rtcp_pli(RtcpPli { sender_ssrc: 7, media_ssrc: 8 })
+    assert rtcp_same(pli, [0x81u8, 206, 0, 2, 0, 0, 0, 7, 0, 0, 0, 8])
+    match only_packet(pli)[0] {
+        .Pli { pli } => { assert pli.sender_ssrc == 7 && pli.media_ssrc == 8 },
+        _ => { assert false },
+    }
+
+    let bye = marshal_rtcp_bye(RtcpBye { ssrcs: [11, 12] })
+    assert rtcp_same(bye, [0x82u8, 203, 0, 2, 0, 0, 0, 11, 0, 0, 0, 12])
+    match only_packet(bye)[0] {
+        .Bye { bye } => { assert bye.ssrcs.len() == 2 && bye.ssrcs[0] == 11 && bye.ssrcs[1] == 12 },
+        _ => { assert false },
+    }
+}
+
+test "rtcp compound keeps unknown packets and rejects corrupt ones" {
+    let raw = std.bytes.Bytes.new()
+    raw.push_bytes(marshal_rtcp_sr(RtcpSenderReport {
+        sender_ssrc: 1, ntp_sec: 0, ntp_frac: 0, rtp_timestamp: 0,
+        packet_count: 0, octet_count: 0, reports: [],
+    }))
+    let sdes: Vec<u8> = [0x81, 202, 0, 2, 0, 0, 0, 1, 1, 1, 0x61, 0]
+    raw.push_bytes(sdes)
+    raw.push_bytes(marshal_rtcp_nack(RtcpNack { sender_ssrc: 1, media_ssrc: 2, missing_seqs: [3] }))
+    raw.push_bytes(marshal_rtcp_pli(RtcpPli { sender_ssrc: 1, media_ssrc: 2 }))
+    let whole = raw.into_vec()
+
+    let .Some(packets) = parse_rtcp_compound(whole) else { assert false; return }
+    assert packets.len() == 4
+    match packets[1] {
+        .Other { payload_type, count_or_fmt, body_len } => {
+            assert payload_type == 202 && count_or_fmt == 1 && body_len == 8
+        },
+        _ => { assert false },
+    }
+    // Re-marshalling drops only the SDES packet.
+    assert marshal_rtcp_compound(packets).len() == whole.len() - sdes.len()
+
+    // Every cut that is not a packet boundary is rejected.
+    for n in 0..whole.len() {
+        let boundary = n == 28 || n == 40 || n == 56
+        assert parse_rtcp_compound(whole[0..n]).is_some() == boundary
+    }
+    let wrong_version = whole.clone()
+    wrong_version[28] = 0x41
+    assert parse_rtcp_compound(wrong_version) is .None
+    let overflow = whole.clone()
+    overflow[2] = 0xFF
+    assert parse_rtcp_compound(overflow) is .None
+    let short_report = whole.clone()
+    short_report[0] = 0x81
+    assert parse_rtcp_compound(short_report) is .None
+
+    // Padding is stripped on the last packet and refused anywhere else.
+    let padded: Vec<u8> = [0xA1, 203, 0, 2, 0, 0, 0, 11, 0, 0, 0, 4]
+    match only_packet(padded)[0] {
+        .Bye { bye } => { assert bye.ssrcs.len() == 1 && bye.ssrcs[0] == 11 },
+        _ => { assert false },
+    }
+    let early = std.bytes.Bytes.new()
+    early.push_bytes(padded)
+    early.push_bytes(sdes)
+    assert parse_rtcp_compound(early.into_vec()) is .None
+    let bad_padding = padded.clone()
+    bad_padding[11] = 9
+    assert parse_rtcp_compound(bad_padding) is .None
+    bad_padding[11] = 0
+    assert parse_rtcp_compound(bad_padding) is .None
+}
+
+test "rtcp tracker reports each gap once across rollover" {
+    let t = RtcpTracker.new(100)
+    assert t.observe_rtp(5, 65534).is_empty()
+    assert rtcp_same_seqs(t.observe_rtp(5, 1), [65535u16, 0])
+    assert t.observe_rtp(5, 1).is_empty()
+    assert t.observe_rtp(5, 65535).is_empty()
+    assert t.observe_rtp(5, 65534).is_empty()
+    assert rtcp_same_seqs(t.observe_rtp(5, 3), [2u16])
+    // Another source has its own sequence space.
+    assert t.observe_rtp(6, 40000).is_empty()
+
+    let raw = t.build_rr_and_nack(5, [0, 2])
+    let .Some(packets) = t.ingest_rtcp(raw) else { assert false; return }
+    assert packets.len() == 2
+    match packets[0] {
+        .Rr { report } => {
+            assert report.sender_ssrc == 100 && report.reports.len() == 1
+            // 65534..65539 expected, 0 and 2 still lost: 2 * 256 / 6.
+            assert report.reports[0].ssrc == 5 && report.reports[0].highest_seq == 65539
+            assert report.reports[0].cumulative_lost == 2 && report.reports[0].fraction_lost == 85
+        },
+        _ => { assert false },
+    }
+    match packets[1] {
+        .Nack { nack } => { assert nack.media_ssrc == 5 && rtcp_same_seqs(nack.missing_seqs, [0u16, 2]) },
+        _ => { assert false },
+    }
+
+    // Nothing lost since the last report, so the interval fraction is zero.
+    assert t.observe_rtp(5, 4).is_empty()
+    match only_packet(t.build_rr_and_nack(5, []))[0] {
+        .Rr { report } => {
+            assert report.reports[0].fraction_lost == 0 && report.reports[0].cumulative_lost == 2
+        },
+        _ => { assert false },
+    }
+
+    assert t.ingest_rtcp([0x80u8, 200, 0, 9]) is .None
+    let stats = t.stats()
+    assert stats.rr_sent == 2 && stats.nack_sent == 1 && stats.rr_received == 1
+    assert stats.nack_received == 1 && stats.malformed == 1 && stats.sr_received == 0
+}
+
+test "rtcp tracker bounds large jumps and forgets sources on BYE" {
+    let t = RtcpTracker.new(100)
+    assert t.observe_rtp(5, 0).is_empty()
+    let missing = t.observe_rtp(5, 2000)
+    assert missing.len() == rtcp_max_new_missing()
+    assert missing[0] == 1488 && missing[missing.len() - 1] == 1999
+
+    assert t.ingest_rtcp(marshal_rtcp_bye(RtcpBye { ssrcs: [5] })) is .Some(_)
+    assert t.stats().bye_received == 1
+    match only_packet(t.build_rr_and_nack(5, []))[0] {
+        .Rr { report } => { assert report.reports.is_empty() },
+        _ => { assert false },
+    }
+    assert t.observe_rtp(5, 9000).is_empty()
+}

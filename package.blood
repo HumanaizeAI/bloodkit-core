@@ -1,0 +1,17 @@
+Package {
+    name: "bloodkit"
+    version: "0.2.0"
+    ffi: Ffi {
+        symbols: [
+            "bk_abi_version",
+            "bk_red_primary",
+            "bk_red_primary_status",
+            "bk_red_extract",
+            "bk_red_history_step",
+            "bk_red_encode_header",
+            "bk_playout_delay_pack",
+            "bk_playout_delay_unpack",
+            "bk_seq_observe",
+        ]
+    }
+}

@@ -1,0 +1,33 @@
+// The join response decides whether an SDK waits for its data channels before sending.
+// Helpers come from tenant_policy_tests.blood.
+namespace bloodkit_runtime
+
+priv fn jr_first_join(client: i32) -> Option<LkJoinResponse> needs { NativeNet } {
+    let .Some(chunk) = net_read_chunk(client, 2000) else { return .None }
+    let .Some((frame, _)) = decode_ws_frame(chunk.view_of()) else { return .None }
+    let .Some(message) = decode_signal_response(frame.payload.view_of()) else { return .None }
+    match message {
+        .Join(join) => .Some(join),
+        _ => .None,
+    }
+}
+
+// server-sdk-go drops, without an error, a reliable message sent before the publisher
+// data channel opens unless the subscriber connection is primary. Fast publish keeps
+// the publisher connection negotiating at join, so the first message does not wait longer.
+test "join response makes the subscriber primary and negotiates the publisher at once" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let .Some(d) = policy_daemon() else { assert false; return }
+        let clients: Vec<i32> = [policy_join(mut d, policy_visitor("north", "guest", "lobby"))]
+        let .Some(join) = jr_first_join(clients[0]) else { assert false; return }
+        assert join.participant.identity == "guest"
+        assert join.subscriber_primary
+        assert join.fast_publish
+        let listener = policy_visitor("north", "listener", "lobby")
+        listener.grant.can_publish = false
+        clients.push(policy_join(mut d, listener))
+        let .Some(passive) = jr_first_join(clients[1]) else { assert false; return }
+        assert passive.subscriber_primary && !passive.fast_publish
+        policy_shutdown(mut d, clients)
+    }
+}

@@ -1,0 +1,40 @@
+namespace bloodkit_runtime
+
+test "never joined room frees one tenant slot at the empty deadline" {
+    let rooms = RoomStore.new(customers())
+    let limits = RoomLimits { empty_timeout_s: 3, departure_timeout_s: 1, max_participants: 2 }
+    assert rooms.create_room("a", "idle", limits, 100)
+    assert rooms.create_room("a", "busy", limits, 100)
+    assert rooms.create_room("b", "idle", limits, 200)
+    assert rooms.join_participant(visitor("a", "guest", "busy"), "busy", .Visitor, .Opus, 3099)
+    assert rooms.tick_timeouts(3099).is_empty()
+    assert !rooms.create_room("a", "next", limits, 3099)
+    assert !rooms.join_participant(visitor("a", "late", "idle"), "idle", .Visitor, .Opus, 3100)
+    assert rooms.tick_timeouts(3100).len() == 1
+    assert rooms.get_room("a", "idle").is_none()
+    assert rooms.get_room("a", "busy").is_some()
+    assert rooms.get_room("b", "idle").is_some()
+    assert rooms.create_room("a", "next", limits, 3100)
+    assert !rooms.create_room("a", "extra", limits, 3100)
+}
+
+test "rejoin keeps quota full until the new last departure deadline" {
+    let rooms = RoomStore.new(customers())
+    let limits = RoomLimits { empty_timeout_s: 5, departure_timeout_s: 1, max_participants: 2 }
+    assert rooms.create_room("a", "call", limits, 100)
+    assert rooms.create_room("a", "other", limits, 100)
+    let guest = visitor("a", "guest", "call")
+    assert rooms.join_participant(guest, "call", .Visitor, .Opus, 200)
+    assert rooms.leave_participant("a", "call", "guest", 300)
+    assert rooms.join_participant(guest, "call", .Visitor, .Opus, 1299)
+    assert rooms.tick_timeouts(1300).is_empty()
+    assert !rooms.create_room("a", "next", limits, 1300)
+    assert rooms.leave_participant("a", "call", "guest", 1400)
+    assert rooms.tick_timeouts(2399).is_empty()
+    assert !rooms.create_room("a", "next", limits, 2399)
+    assert !rooms.join_participant(guest, "call", .Visitor, .Opus, 2400)
+    assert rooms.tick_timeouts(2400).len() == 1
+    assert rooms.get_room("a", "call").is_none()
+    assert rooms.create_room("a", "next", limits, 2400)
+    assert !rooms.create_room("a", "extra", limits, 2400)
+}

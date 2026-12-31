@@ -1,0 +1,228 @@
+// What the in-process Demo says to its visitor: data packets and speech, for the one visitor
+// its job names. Nobody else in the room gets either. A worker's packets are checked as they
+// arrive from its connection; Demo has none, so its packets are checked here instead.
+namespace bloodkit_runtime
+
+@derive(Copy, std.Eq)
+pub enum NativeDelivery {
+    // Sent, or queued in order until the visitor's data channel opens.
+    Sent,
+    // The visitor is away or hasn't accepted Demo yet. Retry data later, and drop audio.
+    NotReady,
+    // The visitor cancelled this epoch. Drop it.
+    Cancelled,
+    // The visitor fell too far behind and was told to rejoin. The packet is lost.
+    Overflowed,
+    // The packet is malformed, repeated, or names someone it may not. Never retry it.
+    Refused,
+    // The daemon no longer holds the job or visitor session. End the call.
+    NotHeld,
+}
+
+// The data channel takes no larger message. One in the queue would block all those behind it.
+const MAX_DATA_MESSAGE: u64 = 16_384
+
+priv fn holds_native_job(d: BloodKitDaemon, active: NativeDemoJob) -> bool {
+    let .Some(held) = d.native_demo_job_for_room(active.job.tenant_id, active.job.room_name) else { return false }
+    is_native_agent(d.host, active.job.tenant_id, active.job.agent_name)
+        && held.participant_sid == active.participant_sid
+        && held.job.dispatch_id == active.job.dispatch_id
+        && held.job.agent_identity == active.job.agent_identity
+        && held.job.participant_identity == active.job.participant_identity
+}
+
+// Epoch 0 means unnumbered, as it does for every other sender.
+priv fn native_epoch_cancelled(d: BloodKitDaemon, active: NativeDemoJob, epoch: u64) -> bool {
+    let .Some(room) = d.host.rooms.get_room(active.job.tenant_id, active.job.room_name) else { return false }
+    let .Some(cancelled) = room.cancelled_epoch else { return false }
+    epoch > 0 && epoch <= cancelled
+}
+
+// The visitor's session and its binding to Demo's track. A removed visitor keeps its connection
+// for a moment after it loses its membership, so both are checked.
+priv fn native_visitor(d: BloodKitDaemon, active: NativeDemoJob) -> Option<(u64, u64)> {
+    if !d.native_participant_joined(active) { return .None }
+    let .Some(room) = d.host.rooms.get_room(active.job.tenant_id, active.job.room_name) else { return .None }
+    if !room.participants.contains(active.job.participant_identity) { return .None }
+    for j in 0..d.conns.len() {
+        if d.conns[j].closed || d.conns[j].phase != .RtcWs || !d.conns[j].proto_mode { continue }
+        if !in_native_room(d.conns[j], active) || d.conns[j].identity != active.job.participant_identity { continue }
+        let .Some(k) = native_binding(d.conns[j], active) else { return .None }
+        return .Some((j, k))
+    }
+    .None
+}
+
+priv fn native_payload_epoch(payload: [u8]) -> u64 {
+    let .Some(text) = body_as_str(payload) else { return 0u64 }
+    match try { std.json.decode<EpochPayloadJson>(text)? } {
+        .Ok(body) => body.epoch,
+        .Err(_) => 0u64,
+    }
+}
+
+// The packet as the visitor will see it, with Demo's identity and sid. .None if it claims
+// another sender or destination, or isn't chat, a text stream or an RPC.
+priv fn seal_native_packet(room: Room, active: NativeDemoJob, packet: LkDataPacket) -> Option<LkDataPacket> {
+    let agent = active.job.agent_identity.clone()
+    let visitor = active.job.participant_identity.clone()
+    if packet.kind > 1 { return .None }
+    if !packet.participant_sid.is_empty() && packet.participant_sid != active.participant_sid { return .None }
+    for identity in packet.destination_identities { if identity != visitor { return .None } }
+    let sealed = LkDataPacket {
+        kind: packet.kind,
+        participant_identity: agent.clone(),
+        destination_identities: [visitor.clone()],
+        sequence: packet.sequence,
+        participant_sid: active.participant_sid.clone(),
+    }
+    if packet.user is .Some(user) {
+        if !packet.participant_identity.is_empty() && packet.participant_identity != agent { return .None }
+        if !user.participant_identity.is_empty() && user.participant_identity != agent { return .None }
+        if !user.participant_sid.is_empty() && user.participant_sid != active.participant_sid { return .None }
+        if !user.destination_sids.is_empty() { return .None }
+        for identity in user.destination_identities { if identity != visitor { return .None } }
+        sealed.user = .Some(LkUserPacket {
+            participant_sid: active.participant_sid.clone(),
+            payload: user.payload.clone(),
+            topic: user.topic.clone(),
+            participant_identity: agent,
+            destination_identities: [visitor],
+        })
+        return .Some(sealed)
+    }
+    // RpcRequest, RpcAck and RpcResponse, then DataStream header, chunk and trailer.
+    let field = packet.raw_oneof_field
+    if field < 10 || field > 15 || packet.raw_oneof_bytes.is_empty() { return .None }
+    let shown = packet_identity(room, agent, packet.participant_identity, field, packet.raw_oneof_bytes.view_of())
+    if !packet.participant_identity.is_empty() && packet.participant_identity != shown { return .None }
+    // Demo transcribes only itself and its own visitor.
+    if shown != agent && shown != visitor { return .None }
+    sealed.participant_identity = shown
+    sealed.raw_oneof_field = field
+    sealed.raw_oneof_bytes = packet.raw_oneof_bytes.clone()
+    .Some(sealed)
+}
+
+// Send one chat, transcript or RPC packet to the job's visitor. Its kind picks the channel.
+// `epoch` is the visitor's epoch that it answers, or 0 if there is none. Call it in order.
+pub fn BloodKitDaemon.deliver_native_data(
+    mut d: BloodKitDaemon, active: NativeDemoJob, packet: LkDataPacket, epoch: u64,
+) -> NativeDelivery needs { NativeWebRtc, NativeNet } {
+    if !holds_native_job(d, active) { return .NotHeld }
+    let answered = epoch
+    if packet.user is .Some(user) {
+        let named = native_payload_epoch(user.payload.view_of())
+        if named > 0 && epoch > 0 && named != epoch { return .Refused }
+        if named > 0 { answered = named }
+    }
+    // A trailer says nothing new, and without it a cancelled reply never ends in the browser.
+    let is_trailer = packet.user.is_none() && packet.raw_oneof_field == 15u32
+    if !is_trailer && native_epoch_cancelled(d, active, answered) { return .Cancelled }
+    let .Some((j, _)) = native_visitor(d, active) else { return .NotReady }
+
+    let .Some(room) = d.host.rooms.get_room(active.job.tenant_id, active.job.room_name) else { return .NotReady }
+    let .Some(demo) = room.participants.get_view(active.job.agent_identity) else { return .NotReady }
+    if !demo.grant.can_publish_data { return .Refused }
+    let .Some(sealed) = seal_native_packet(room, active, packet) else { return .Refused }
+    let wire = encode_data_packet(sealed)
+    if wire.len() > MAX_DATA_MESSAGE { return .Refused }
+    let reliable = sealed.kind == 0
+    if sealed.user is .Some(user) {
+        // The same topic and epoch rules as a packet from a connected agent.
+        let routed = d.host.rooms.route_data(DataPacket {
+            tenant_id: active.job.tenant_id.clone(),
+            room_name: active.job.room_name.clone(),
+            sender_identity: active.job.agent_identity.clone(),
+            topic: user.topic.clone(),
+            payload: user.payload.clone(),
+            reliable,
+            epoch: answered,
+        })
+        if routed.is_none() { return .Refused }
+    }
+    let sub = d.conns[j].sub_rtc
+    if !deliver_data(mut d.conns[j].pending_dc_out, sub, wire, reliable) {
+        require_rejoin(mut d, j)
+        return .Overflowed
+    }
+    .Sent
+}
+
+// Send one Opus frame of Demo's speech to the job's visitor, as Opus or RED, whichever the
+// visitor negotiated. frame.ssrc must be native_speaking_track(active).ssrc. The frame's
+// playout delay is sent only if the visitor negotiated that extension. The host answers the
+// visitor's NACKs from the binding's retransmit buffer.
+pub fn BloodKitDaemon.deliver_native_audio(
+    mut d: BloodKitDaemon, active: NativeDemoJob, frame: RtpFrame, epoch: u64, now_ms: u64,
+) -> NativeDelivery needs { NativeWebRtc } {
+    if !holds_native_job(d, active) { return .NotHeld }
+    let .Some(track) = native_speaking_track(active) else { return .NotHeld }
+    if frame.ssrc != track.ssrc || frame.codec != .Opus || frame.payload_type != opus_payload_type()
+        || frame.payload.is_empty() { return .Refused }
+    if native_epoch_cancelled(d, active, epoch) { return .Cancelled }
+    let .Some((j, k)) = native_visitor(d, active) else { return .NotReady }
+    // `reported` means that the visitor accepted the track and its transport is up.
+    if !may_subscribe(d.conns[j]) || !d.conns[j].sub_tracks[k].reported { return .NotReady }
+    let .Some(target) = d.conns[j].sub_rtc else { return .NotReady }
+
+    let packets = d.host.forwarder.forward_rtp(
+        active.job.tenant_id, active.job.room_name, active.job.agent_identity, frame,
+    )
+    let outcome: NativeDelivery = .Refused
+    for packet in packets {
+        if packet.subscriber_id != active.job.participant_identity { continue }
+        let out = packet.frame.clone()
+        out.ssrc = d.conns[j].sub_tracks[k].out_ssrc
+        let .Some(wire) = marshal_rtp(out, d.conns[j].sub_playout_ext_id) else { continue }
+        if target.send_rtp(wire.view_of()).is_none() { return .NotReady }
+        d.host.srtp_packets_protected += 1
+        remember_rtp(mut d.conns[j].sub_tracks[k].retransmit, wire.view_of(), now_ms)
+        // Bridge brief gaps between Opus frames without signalling every packet.
+        d.conns[j].sub_tracks[k].audible_until_ms = now_ms + 250
+        outcome = .Sent
+    }
+    outcome
+}
+
+// One driver step can produce an ordered group of data messages and one due
+// audio frame. The driver retains the originals until it receives a receipt.
+pub struct NativeReply {
+    // The session that started this call. A rejoin may reuse the identity and dispatch.
+    pub visitor_sid: str,
+    pub job: NativeDemoJob,
+    pub epoch: u64,
+    pub chat: Vec<LkDataPacket>,
+    pub audio: Option<RtpFrame>,
+}
+
+pub struct NativeReceipt {
+    // One status per attempted message. On NotReady retry that message and
+    // the remaining suffix. Overflowed and NotHeld end this call.
+    pub chat: Vec<NativeDelivery>,
+    // Never retry speech. None means absent or the call ended during data delivery.
+    pub audio: Option<NativeDelivery>,
+}
+
+priv fn deliver_replies(mut d: BloodKitDaemon, replies: [NativeReply], now_ms: u64) -> Vec<NativeReceipt>
+    needs { NativeWebRtc, NativeNet } {
+    let receipts: Vec<NativeReceipt> = []
+    for reply in replies {
+        let chat: Vec<NativeDelivery> = []
+        let audio: Option<NativeDelivery> = .None
+        // A reconnect can arrive in the same poll as a reply from the old session.
+        let stale = reply.visitor_sid.is_empty() || reply.visitor_sid != native_visitor_sid(d, reply.job.job.dispatch_id)
+        let ended = false
+        for packet in reply.chat {
+            let status: NativeDelivery = if stale { .NotHeld } else { d.deliver_native_data(reply.job, packet, reply.epoch) }
+            chat.push(status)
+            ended = status == .Overflowed || status == .NotHeld
+            if ended || status == .NotReady { break }
+        }
+        if !ended && reply.audio is .Some(frame) {
+            audio = if stale { .Some(.NotHeld) } else { .Some(d.deliver_native_audio(reply.job, frame, reply.epoch, now_ms)) }
+        }
+        receipts.push(NativeReceipt { chat, audio })
+    }
+    receipts
+}

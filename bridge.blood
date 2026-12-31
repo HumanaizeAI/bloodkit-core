@@ -1,0 +1,167 @@
+namespace bloodkit
+
+// Non-zero ABI status codes so a zero return always indicates a runtime trap:
+// 0 = Runtime trap (never returned normally)
+// 1 = OK
+// 2 = IncompleteHeader / InvalidField / Overflow
+// 3 = IncompleteBlock / BufTooSmall
+// 4 = OutputTooSmall
+
+@export("bk_abi_version")
+pub fn abi_version() -> u32 { 2 }
+
+// Legacy v1 primary locator kept for compatibility.
+// The low byte carries the primary payload type. A zero result signals invalid input or trap.
+@export("bk_red_primary")
+pub fn red_primary(raw: [u8]) -> u64 {
+    let .Some(p) = find_primary(raw) else { return 0 }
+    p.start * 256 + p.payload_type.to_u64()
+}
+
+// Error-classifying primary locator: 1 = OK, 2 = IncompleteHeader, 3 = IncompleteBlock.
+@export("bk_red_primary_status")
+pub fn red_primary_status(raw: [u8], mut start_out: u64, mut pt_out: u8) -> u8 {
+    match parse_primary(raw) {
+        .Ok(p) => {
+            start_out = p.start
+            pt_out = p.payload_type
+            1
+        },
+        .Err(.IncompleteHeader) => {
+            start_out = 0
+            pt_out = 0
+            2
+        },
+        .Err(.IncompleteBlock) => {
+            start_out = 0
+            pt_out = 0
+            3
+        },
+    }
+}
+
+// Extract selected redundant blocks and primary block descriptors.
+// Status: 1 = OK, 2 = IncompleteHeader, 3 = IncompleteBlock, 4 = OutputTooSmall.
+@export("bk_red_extract")
+pub fn red_extract(raw: [u8], recover_bits: u8, mut out: [RedBlock], mut count_out: u32) -> u8 {
+    match extract_blocks(raw, recover_bits, mut out) {
+        .Ok(n) => {
+            count_out = n
+            1
+        },
+        .Err(.IncompleteHeader) => {
+            count_out = 0
+            2
+        },
+        .Err(.IncompleteBlock) => {
+            count_out = 0
+            3
+        },
+        .Err(.OutputTooSmall) => {
+            count_out = 0
+            4
+        },
+    }
+}
+
+// Advance RFC 2198 receive history and return (0x100 | recover_bits); 0 indicates a trap.
+@export("bk_red_history_step")
+pub fn red_history_step(mut state: RedHistory, seq: u16, max_red: u8) -> u16 {
+    256u16 + state.step(seq, max_red).to_u16()
+}
+
+// Pack one 4-byte RFC 2198 redundant block header.
+// Status: 1 = OK, 2 = InvalidField, 3 = BufTooSmall.
+@export("bk_red_encode_header")
+pub fn red_encode_header(pt: u8, offset: u16, length: u16, mut out: [u8]) -> u8 {
+    if out.len() < 4 { return 3 }
+    let .Some(hdr) = red_header(pt, offset, length) else { return 2 }
+    out[0] = hdr[0]
+    out[1] = hdr[1]
+    out[2] = hdr[2]
+    out[3] = hdr[3]
+    1
+}
+
+// Pack 3-byte RTP playout-delay extension.
+// Status: 1 = OK, 2 = Overflow, 3 = BufTooSmall.
+@export("bk_playout_delay_pack")
+pub fn playout_delay_pack(min_ms: u16, max_ms: u16, mut out: [u8]) -> u8 {
+    if out.len() < 3 { return 3 }
+    let .Some(bytes) = pack_delay(Delay { min_ms: min_ms, max_ms: max_ms }) else { return 2 }
+    out[0] = bytes[0]
+    out[1] = bytes[1]
+    out[2] = bytes[2]
+    1
+}
+
+// Unpack 3-byte RTP playout-delay extension.
+// Status: 1 = OK, 3 = BufTooSmall.
+@export("bk_playout_delay_unpack")
+pub fn playout_delay_unpack(raw: [u8], mut min_out: u16, mut max_out: u16) -> u8 {
+    let .Some(d) = unpack_delay(raw) else {
+        min_out = 0
+        max_out = 0
+        return 3
+    }
+    min_out = d.min_ms
+    max_out = d.max_ms
+    1
+}
+
+// Observe one RTP sequence number in a 64-packet receive window.
+// Returns: 1 = First, 2 = Advance, 3 = Repair, 4 = Duplicate, 5 = Old, 6 = Ambiguous (0 = trap).
+@export("bk_seq_observe")
+pub fn seq_observe(mut state: SeqWindow, seq: u16) -> u8 {
+    match state.observe(seq) {
+        .First => 1,
+        .Advance => 2,
+        .Repair => 3,
+        .Duplicate => 4,
+        .Old => 5,
+        .Ambiguous => 6,
+    }
+}
+
+test "RED bridge encodes the offset, status, recovery, playout delay and sequence window" {
+    assert abi_version() == 2
+    let raw: [u8; 7] = [239, 15, 0, 1, 111, 5, 6]
+    assert red_primary(raw) == 6 * 256 + 111
+    assert red_primary(raw[..5]) == 0
+    assert red_primary(b"") == 0
+
+    let start = 0u64
+    let pt = 0u8
+    assert red_primary_status(raw, mut start, mut pt) == 1 && start == 6 && pt == 111
+    assert red_primary_status(raw[..4], mut start, mut pt) == 2
+    assert red_primary_status(raw[..5], mut start, mut pt) == 3
+
+    let empty = RedBlock { payload_type: 0, is_primary: 0, seq_delta: 0, ts_offset: 0, data_offset: 0, data_len: 0 }
+    let out: [RedBlock; 2] = [empty, empty]
+    let count = 0u32
+    assert red_extract(raw, 1, mut out, mut count) == 1 && count == 2
+    assert out[0].seq_delta == 1 && out[0].ts_offset == 960 && out[0].data_offset == 5 && out[0].data_len == 1
+    assert out[1].is_primary == 1 && out[1].data_offset == 6 && out[1].data_len == 1
+
+    let hdr: [u8; 4] = [0, 0, 0, 0]
+    assert red_encode_header(111, 960, 1, mut hdr) == 1
+    assert hdr[0] == 239 && hdr[1] == 15 && hdr[2] == 0 && hdr[3] == 1
+    assert red_encode_header(128, 0, 0, mut hdr) == 2
+
+    let pd: [u8; 3] = [0, 0, 0]
+    assert playout_delay_pack(100, 200, mut pd) == 1
+    let min_ms = 0u16
+    let max_ms = 0u16
+    assert playout_delay_unpack(pd, mut min_ms, mut max_ms) == 1 && min_ms == 100 && max_ms == 200
+    assert playout_delay_pack(0, 40960, mut pd) == 2
+
+    let h = new_red_history()
+    assert red_history_step(mut h, 10, 2) == 256
+    assert red_history_step(mut h, 12, 2) == 257
+
+    let w = SeqWindow {}
+    assert seq_observe(mut w, 65535) == 1
+    assert seq_observe(mut w, 1) == 2
+    assert seq_observe(mut w, 0) == 3
+    assert seq_observe(mut w, 0) == 4
+}

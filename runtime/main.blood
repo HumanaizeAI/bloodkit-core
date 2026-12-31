@@ -1,0 +1,336 @@
+// Runnable Go-free BloodKit native RTC host executable.
+// Usage:
+//   bloodkit-host --self-check
+//   bloodkit-host --smoke
+//   bloodkit-host --config <0600-json-path>
+namespace bloodkit_runtime
+
+pub fn run_native_self_check() -> bool needs { NativeCrypto, NativeWebRtc } {
+    // 1. BloodKit ABI 2 packet primitives
+    let raw: [u8; 7] = [239, 15, 0, 1, 111, 5, 6]
+    let .Some(p) = bloodkit.find_primary(raw) else { return false }
+    if p.payload_type != 111 || p.start != 6 { return false }
+    let .Some(_) = bloodkit.red_header(111u8, 960u16, 2u16) else { return false }
+    let .Some(_) = bloodkit.pack_delay(bloodkit.clamped_delay(20u16, 200u16)) else { return false }
+
+    // 2. OpenSSL RFC 6455 SHA-1 + HMAC-SHA256 + Protobuf wire map + RTCP tracker sanity
+    let .Some(accept) = websocket_accept_key("dGhlIHNhbXBsZSBub25jZQ==") else { return false }
+    if accept != "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" { return false }
+    let pw = ProtoWriter.new()
+    pw.write_string_map_entry(15u32, "voice", "on")
+    let pbytes = ProtoWriter.finish(move pw)
+    let pr = ProtoReader.new(pbytes.view_of())
+    let .Some(tag) = pr.read_tag() else { return false }
+    if tag.0 != 15u32 || tag.1 != 2u8 { return false }
+    let .Some(kv) = pr.read_string_map_entry() else { return false }
+    if kv.0 != "voice" || kv.1 != "on" { return false }
+    // JoinResponse fields 10 and 11 carry the heartbeat timing in seconds.
+    let timing: [u8; 4] = [0x50, 15, 0x58, 5]
+    let .Some(join) = decode_join_response(timing) else { return false }
+    if join.ping_timeout != 15 || join.ping_interval != 5 { return false }
+    let rtcp_tr = RtcpTracker.new(0x01020304u32)
+    let _ = rtcp_tr.observe_rtp(0x11223344u32, 1u16)
+    let rtcp_st = rtcp_tr.stats()
+    if rtcp_st.malformed != 0 { return false }
+
+    // 3. Real OpenSSL DTLS 1.2 + RFC 5764 SRTP + Cisco libsrtp2 handshake & packet round-trip
+    let .Some(c) = webrtc_create_mem(true) else { return false }
+    let .Some(s) = webrtc_create_mem(false) else { c.close(); return false }
+    let .Some(fp_c) = c.local_fingerprint() else { c.close(); s.close(); return false }
+    let .Some(fp_s) = s.local_fingerprint() else { c.close(); s.close(); return false }
+    if !c.set_remote_fingerprint(fp_s) || !s.set_remote_fingerprint(fp_c) {
+        c.close()
+        s.close()
+        return false
+    }
+    if !drive_mem_dtls_handshake(c, s) {
+        c.close()
+        s.close()
+        return false
+    }
+    let pkt = RtpFrame {
+        payload_type: 111u8, sequence_number: 1u16, timestamp: 960u32, ssrc: 0x01020304u32,
+        marker: true, codec: .Opus, payload: [0xf8u8, 0xffu8, 0xfeu8],
+        playout_delay_min_ms: .None, playout_delay_max_ms: .None,
+    }
+    let .Some(wire) = marshal_rtp(pkt, 0u8) else { c.close(); s.close(); return false }
+    let .Some(_) = c.send_rtp(wire.view_of()) else { c.close(); s.close(); return false }
+    let .Some(enc) = c.pop_outbound() else { c.close(); s.close(); return false }
+    let ok = s.feed_datagram(enc.view_of())
+    let got = s.recv_rtp()
+    let cs = c.stats()
+    let ss = s.stats()
+    c.close()
+    s.close()
+    ok && got.is_some() && cs.fp_verified && ss.fp_verified && ss.srtp_unprotected == 1
+}
+
+pub fn run_live_smoke_report() -> Option<str> needs { NativeCrypto, NativeWebRtc, NativeNet } {
+    // 1. Live libjuice ICE UDP + OpenSSL DTLS 1.2 + libsrtp2 round-trip
+    let .Some(a) = webrtc_create_ice(true, "127.0.0.1", "", 0u16) else { return .None }
+    let .Some(b) = webrtc_create_ice(false, "127.0.0.1", "", 0u16) else { a.close(); return .None }
+    let .Some(fp_a) = a.local_fingerprint() else { a.close(); b.close(); return .None }
+    let .Some(fp_b) = b.local_fingerprint() else { a.close(); b.close(); return .None }
+    let _ = a.set_remote_fingerprint(fp_b)
+    let _ = b.set_remote_fingerprint(fp_a)
+    let .Some(sdp_a) = a.ice_local_sdp() else { a.close(); b.close(); return .None }
+    let .Some(sdp_b) = b.ice_local_sdp() else { a.close(); b.close(); return .None }
+    let _ = a.ice_set_remote_sdp(sdp_b)
+    let _ = b.ice_set_remote_sdp(sdp_a)
+    let _ = a.ice_gather()
+    let _ = b.ice_gather()
+
+    let deadline = NativeNet.now_ms() + 5000u64
+    let done_sent = false
+    let ready = false
+    while NativeNet.now_ms() < deadline {
+        while true {
+            match a.ice_pop_local_candidate() {
+                .Some(ca) => { let _ = b.ice_add_remote_candidate(ca) },
+                .None => { break },
+            }
+        }
+        while true {
+            match b.ice_pop_local_candidate() {
+                .Some(cb) => { let _ = a.ice_add_remote_candidate(cb) },
+                .None => { break },
+            }
+        }
+        if !done_sent && a.ice_state() >= 2 && b.ice_state() >= 2 {
+            let _ = a.ice_remote_gathering_done()
+            let _ = b.ice_remote_gathering_done()
+            done_sent = true
+        }
+        if a.ice_state() >= 3 && b.ice_state() >= 3 {
+            if a.dtls_step() == 2 && b.dtls_step() == 2 {
+                ready = true
+                break
+            }
+        }
+    }
+    if !ready {
+        a.close()
+        b.close()
+        return .None
+    }
+
+    // Send 10 encrypted RTP frames over real libjuice UDP + libsrtp2
+    let sent = 0u64
+    let recvd = 0u64
+    while sent < 10 {
+        let pkt = RtpFrame {
+            payload_type: 111u8,
+            sequence_number: (100u64 + sent).to_u16(),
+            timestamp: (960u64 * (sent + 1)).to_u32(),
+            ssrc: 0x55667788u32,
+            marker: sent == 0,
+            codec: .Opus,
+            payload: [0xf8u8, 0xffu8, 0xfeu8],
+            playout_delay_min_ms: .None,
+            playout_delay_max_ms: .None,
+        }
+        let .Some(wire) = marshal_rtp(pkt, 0u8) else { a.close(); b.close(); return .None }
+        let .Some(_) = a.send_rtp(wire.view_of()) else { a.close(); b.close(); return .None }
+        sent += 1
+    }
+    let r_deadline = NativeNet.now_ms() + 3000u64
+    let decoded_frames: Vec<RtpFrame> = []
+    while recvd < 10 && NativeNet.now_ms() < r_deadline {
+        match b.recv_rtp() {
+            .Some(plain) => {
+                if parse_rtp(plain.view_of()) is .Some(df) {
+                    decoded_frames.push(df)
+                }
+                recvd += 1
+            },
+            .None => {},
+        }
+    }
+    let st_a = a.stats()
+    let st_b = b.stats()
+    let tcp_active = a.ice_tcp_active() || b.ice_tcp_active()
+    a.close()
+    b.close()
+    if recvd != 10 || decoded_frames.len() != 10 || tcp_active { return .None }
+
+    // 2. End-to-end Demo worker + tenant isolation + SFU forwarding + live loopback TCP check
+    let tenant = TenantConfig {
+        tenant_id: "cust-demo",
+        api_key: "key_demo_smoke",
+        api_secret: "smoke-secret-at-least-32-bytes-long-0001",
+        agent_name: "demo",
+        max_rooms: 16u64,
+    }
+    let reg = TenantRegistry.new()
+    let _ = reg.register(tenant)
+    let rooms = RoomStore.new(reg)
+    let dispatches = DispatchRegistry.new(reg)
+    let fwd = ForwarderRegistry.new()
+    let now_ms = 1_700_000_000_000u64
+    let meta = "{\"agentIdentity\":\"guide-smoke-1\",\"participantIdentity\":\"visitor-smoke-1\",\"host\":{\"page\":\"home\"}}"
+    let dreq = DispatchRequest {
+        tenant_id: "cust-demo",
+        room_name: "demo-smoke-room",
+        agent_name: "demo",
+        metadata_json: meta,
+    }
+    let .Some(_) = provision_session_with_dispatch(mut rooms, mut dispatches, dreq, now_ms) else {
+        return .None
+    }
+    let .Some(demo) = poll_and_attach_demo_worker(
+        default_demo_config("cust-demo"),
+        tenant,
+        mut rooms,
+        mut dispatches,
+        mut fwd,
+        now_ms,
+    ) else { return .None }
+    // Verify Demo subscriber is wired in ForwarderRegistry and receives forwarded RTP.
+    let has_sub = match fwd.room("cust-demo", "demo-smoke-room") {
+        .Some(rf) => rf.subscriber("guide-smoke-1").is_some(),
+        .None => false,
+    }
+    if !has_sub { return .None }
+    let forwarded_to_demo = 0u64
+    for df in decoded_frames {
+        let outs = fwd.forward_rtp("cust-demo", "demo-smoke-room", "visitor-smoke-1", df)
+        forwarded_to_demo += outs.len()
+    }
+    if forwarded_to_demo != 10 { return .None }
+
+    let chat_pkt = DataPacket {
+        tenant_id: "cust-demo",
+        room_name: "demo-smoke-room",
+        sender_identity: "visitor-smoke-1",
+        topic: "lk.chat",
+        payload: std.bytes.of_str("Is this a loopback test?"),
+        reliable: true,
+        epoch: 1u64,
+    }
+    let .Some(reply) = demo.handle_data(chat_pkt) else { return .None }
+    let cancel_pkt = DataPacket {
+        tenant_id: "cust-demo",
+        room_name: "demo-smoke-room",
+        sender_identity: "visitor-smoke-1",
+        topic: "concierge.cancel",
+        payload: std.bytes.of_str("{\"epoch\":1}"),
+        reliable: true,
+        epoch: 1u64,
+    }
+    let _ = demo.handle_data(cancel_pkt)
+    let stale_pkt = DataPacket {
+        tenant_id: "cust-demo",
+        room_name: "demo-smoke-room",
+        sender_identity: "visitor-smoke-1",
+        topic: "concierge.action",
+        payload: std.bytes.of_str("{\"id\":\"a1\"}"),
+        reliable: true,
+        epoch: 1u64,
+    }
+    let _ = demo.handle_data(stale_pkt)
+    let _ = dispatches.complete_job(demo.tenant_id, demo.dispatch_id)
+    if demo.stale_acks_ignored != 1 || reply.audio_frames.len() != 2 {
+        return .None
+    }
+
+    // 3. Quick loopback TCP connect sanity check
+    let .Some((lfd, lport)) = net_listen_ipv4("127.0.0.1", 0u16) else { return .None }
+    let .Some(cfd) = net_connect_ipv4("127.0.0.1", lport) else { NativeNet.close(lfd); return .None }
+    let afd = NativeNet.accept(lfd, 1000)
+    NativeNet.close(cfd)
+    if afd >= 0 { NativeNet.close(afd) }
+    NativeNet.close(lfd)
+    if afd < 0 { return .None }
+
+    .Some("{\"runtime\":\"bloodkit-native\",\"go_free\":true,\"abi_version\":2,\"ice_udp_connected\":true,\"dtls_fp_verified\":true,\"srtp_protected\":${st_a.srtp_protected},\"srtp_unprotected\":${st_b.srtp_unprotected},\"sfu_forwarded\":${forwarded_to_demo},\"demo_turns\":${demo.turns_handled},\"demo_audio_frames\":${reply.audio_frames.len()},\"stale_acks_ignored\":${demo.stale_acks_ignored}}")
+}
+
+// The standalone RTC binary only serves external workers. Refuse to take a
+// worker's dispatches unless the executable actually links the provider loop.
+fn standalone_host(cfg: HostConfigJson) -> Option<BloodKitHost> {
+    let .Some(host) = BloodKitHost.from_config(cfg) else { return .None }
+    if host.native_demo.is_some() || host.native_aux.is_some() { return .None }
+    .Some(host)
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        provide { std.os.Libc } {
+            provide { NativeCrypto } {
+                provide { NativeWebRtc } {
+                    provide { NativeNet } {
+                    let args = std.os.args()
+                    if args.len() >= 1 && args[0] == "--self-check" {
+                        if run_native_self_check() {
+                            std.sys.Stdio.write_out(b"{\"runtime\":\"bloodkit-native\",\"go_free\":true,\"abi_version\":2,\"webrtc_libs\":[\"libjuice\",\"ice-tcp\",\"openssl-dtls\",\"libsrtp2\",\"libusrsctp\"],\"self_check\":\"ok\"}\n")?
+                            return
+                        }
+                        std.sys.Stdio.eprintln("bloodkit-host: self-check failed")
+                        std.os.exit(1)
+                    }
+                    if args.len() >= 1 && args[0] == "--smoke" {
+                        match run_live_smoke_report() {
+                            .Some(json_line) => {
+                                let out = std.bytes.Bytes.new()
+                                out.push_str(json_line)
+                                out.push_str("\n")
+                                std.sys.Stdio.write_out(out.view_of())?
+                                return
+                            },
+                            .None => {
+                                std.sys.Stdio.eprintln("bloodkit-host: smoke failed")
+                                std.os.exit(1)
+                            },
+                        }
+                    }
+                    if args.len() >= 2 && args[0] == "--config" {
+                        let cfg_path = args[1].clone()
+                        if !net_is_private_config(cfg_path) {
+                            std.sys.Stdio.eprintln("bloodkit-host: use a private configuration file (0600)")
+                            std.os.exit(1)
+                        }
+                        if !run_native_self_check() {
+                            std.sys.Stdio.eprintln("bloodkit-host: startup self-check failed")
+                            std.os.exit(1)
+                        }
+                        let raw = std.sys.Fs.read_text(cfg_path)?
+                        let .Some(cfg) = parse_host_config_json(raw) else {
+                            std.sys.Stdio.eprintln("bloodkit-host: invalid host JSON config or short secret (<32 bytes)")
+                            std.os.exit(1)
+                            return
+                        }
+                        let .Some(host) = standalone_host(cfg) else {
+                            std.sys.Stdio.eprintln("bloodkit-host: invalid tenant configuration or native worker requested in RTC-only host")
+                            std.os.exit(1)
+                            return
+                        }
+                        let .Some((listen_fd, bound_port)) = net_listen_ipv4(host.bind_host, host.http_port) else {
+                            std.sys.Stdio.eprintln("bloodkit-host: failed to bind TCP listener")
+                            std.os.exit(1)
+                            return
+                        }
+                        let banner = "{\"event\":\"starting_bloodkit_host\",\"runtime\":\"bloodkit-native\",\"go_free\":true,\"abi_version\":2,\"bind\":\"${host.bind_host}\",\"port\":${bound_port}}\n"
+                        std.sys.Stdio.write_out(std.bytes.of_str(banner).view_of())?
+                        let max_reqs = 0u64
+                        if args.len() >= 4 && args[2] == "--max-requests" {
+                            max_reqs = try { std.num.parse_u64(args[3])? } catch {
+                                std.Malformed { .. } => 0u64,
+                                std.Overflow { .. } => 0u64,
+                            }
+                        }
+                        let daemon = BloodKitDaemon.new(host, listen_fd, bound_port)
+                        while max_reqs == 0 || daemon.completed_http < max_reqs {
+                            daemon.step(2)
+                        }
+                        daemon.close_all()
+                        NativeNet.close(listen_fd)
+                        return
+                    }
+                    std.sys.Stdio.eprintln("usage: bloodkit-host --self-check | --smoke | --config <0600-json> [--max-requests N]")
+                    std.os.exit(2)
+                    }
+                }
+            }
+        }
+    }
+}

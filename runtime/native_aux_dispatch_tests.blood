@@ -1,0 +1,265 @@
+// Offline tests for native Demo and native Aux, on separate tenants and sharing one.
+// Every deadline uses an injected clock, synthetic credentials and loopback sockets only.
+namespace bloodkit_runtime
+
+// Two named agents sharing a synthetic tenant.
+priv fn na_shared(demo: bool, aux: bool) -> HostTenantJson {
+    let tenant = nk_tenant("shared", "demo", demo)
+    tenant.secondary_agent_name = .Some("auxiliary-agent")
+    tenant.native_aux = aux
+    tenant
+}
+
+priv fn na_store(id: str) -> HostTenantJson {
+    let tenant = nk_tenant(id, "auxiliary-agent", false)
+    tenant.native_aux = true
+    tenant
+}
+
+priv fn na_target(tenant_id: str, agent_name: str) -> Option<NativeDemoTarget> {
+    .Some(NativeDemoTarget { tenant_id: tenant_id.clone(), agent_name: agent_name.clone() })
+}
+
+// Rooms "front" and "store" on the shared tenant, each with a job for its own agent.
+priv fn na_dispatch_both(mut d: BloodKitDaemon, now_ms: u64) -> (str, str) {
+    for room in ["front", "store"] {
+        assert d.host.rooms.create_room("shared", room, default_room_limits(), now_ms)
+    }
+    let store = nk_create_dispatch(mut d, "shared", "store", "auxiliary-agent", "shopper", now_ms)
+    let front = nk_create_dispatch(mut d, "shared", "front", "demo", "caller", now_ms)
+    (front, store)
+}
+
+test "native Aux config is opt-in, independent of Demo and refused by the RTC-only host" {
+    let second = ",\"secondary_agent_name\":\"auxiliary-agent\""
+    for (extra, demo, aux) in [
+        ("$second", false, false),
+        ("$second,\"native_demo\":true", true, false),
+        ("$second,\"native_aux\":true", false, true),
+        ("$second,\"native_demo\":true,\"native_aux\":true", true, true),
+    ] {
+        let .Some(cfg) = parse_host_config_json(sa_tenant_json("demo", extra)) else { assert false; return }
+        let .Some(host) = BloodKitHost.from_config(cfg) else { assert false; return }
+        assert host.native_demo == if demo { na_target("shared", "demo") } else { .None }
+        assert host.native_aux == if aux { na_target("shared", "auxiliary-agent") } else { .None }
+        assert host.uses_native_demo("shared") == demo && host.uses_native_aux("shared") == aux
+        assert !host.uses_native_aux("other")
+        assert standalone_host(cfg).is_some() == (!demo && !aux)
+    }
+
+    // The two roles can also serve separate tenants.
+    let .Some(host) = BloodKitHost.from_config(nk_cfg([nk_tenant("demo", "demo-frontdesk-preview", true), na_store("bravo")])) else { assert false; return }
+    assert host.native_demo == na_target("demo", "demo-frontdesk-preview")
+    assert host.native_aux == na_target("bravo", "auxiliary-agent")
+    assert !host.uses_native_aux("demo") && !host.uses_native_demo("bravo")
+
+    // This fixture runs auxiliary-agent through native_demo on a tenant of its own.
+    let .Some(pilot) = BloodKitHost.from_config(nk_cfg([nk_tenant("bravo", "auxiliary-agent", true)])) else { assert false; return }
+    assert pilot.native_demo == na_target("bravo", "auxiliary-agent") && pilot.native_aux.is_none()
+}
+
+test "native Aux config refuses a missing name, a second tenant and one agent in two roles" {
+    for (agent, extra) in [
+        ("demo", ",\"native_aux\":true"),
+        ("", ",\"native_aux\":true"),
+        ("demo", ",\"secondary_agent_name\":\"Auxiliary-Agent\",\"native_aux\":true"),
+        ("demo", ",\"secondary_agent_name\":\"auxiliary-agent\",\"native_aux\":\"true\""),
+        ("auxiliary-agent", ",\"native_demo\":true,\"native_aux\":true"),
+        ("auxiliary-agent", ",\"secondary_agent_name\":\"demo\",\"native_demo\":true"),
+    ] {
+        assert parse_host_config_json(sa_tenant_json(agent, extra)).is_none()
+    }
+
+    // Embedders build the configuration without the JSON parser.
+    let unnamed = nk_tenant("solo", "demo", false)
+    unnamed.native_aux = true
+    let both = na_store("solo")
+    both.native_demo = true
+    let swapped = nk_tenant("solo", "auxiliary-agent", true)
+    swapped.secondary_agent_name = .Some("demo")
+    for tenant in [unnamed, both, swapped] { assert BloodKitHost.from_config(nk_cfg([tenant.clone()])).is_none() }
+    for tenant in [na_store("one"), na_shared(true, true)] {
+        assert BloodKitHost.from_config(nk_cfg([tenant.clone()])).is_some()
+        assert BloodKitHost.from_config(nk_cfg([tenant.clone(), na_store("two")])).is_none()
+    }
+}
+
+test "native Demo and external Aux share one key, and Aux's worker still registers and serves" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let .Some(d) = nk_daemon([na_shared(true, false)]) else { assert false; return }
+        let clients: Vec<i32> = [
+            nk_attach_worker(mut d, "shared", "demo", "old-demo"),
+            nk_attach_worker(mut d, "shared", "", "aux-worker"),
+        ]
+        d.conns[1].agent_registered = false
+        sa_register(mut d, 1, "auxiliary-agent")
+        assert d.conns[1].agent_registered
+        let t = nk_now_ms()
+        let (front, store) = na_dispatch_both(mut d, t)
+        pump_webrtc_and_agents(mut d, t)
+
+        assert d.native_demo_jobs.len() == 1
+        assert d.native_demo_jobs[0].job.dispatch_id == front && d.native_demo_jobs[0].role == .Demo
+        assert sa_offers(d, 0).is_empty() && sa_offers(d, 1) == [store.clone()]
+
+        // Aux's worker leaves its name blank, and must not appear as Demo.
+        nk_send_avail(mut d, 1, store, true, t)
+        let .Some(assigned) = policy_assignment(clients[1]) else { assert false; return }
+        assert assigned.job.id == store && assigned.job.agent_name == "auxiliary-agent"
+        let .Some(claims) = verify_hs256_jwt(d.host.tenants, assigned.token, t / 1000) else { assert false; return }
+        assert claims.name == "Aux" && claims.grant.room == "store" && claims.grant.agent
+
+        // It cannot finish Demo's job, nor pick up Demo's work by registering again.
+        nk_send_job_done(mut d, 1, front, t)
+        assert nk_dispatch_state(d, "shared", "front", front) == .Some(.Accepted)
+        sa_register(mut d, 1, "demo")
+        assert d.release_native_demo_job(front)
+        let next = nk_create_dispatch(mut d, "shared", "front", "demo", "caller", t)
+        pump_webrtc_and_agents(mut d, t)
+        assert sa_offers(d, 1).is_empty()
+        assert d.native_demo_jobs.len() == 1 && d.native_demo_jobs[0].job.dispatch_id == next
+        nk_close(mut d, clients)
+    }
+}
+
+test "native Aux runs beside an external Demo worker" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let .Some(d) = nk_daemon([na_shared(false, true)]) else { assert false; return }
+        let clients: Vec<i32> = [
+            nk_attach_worker(mut d, "shared", "demo", "demo-worker"),
+            nk_attach_worker(mut d, "shared", "auxiliary-agent", "old-aux"),
+        ]
+        let (front, store) = na_dispatch_both(mut d, nk_now_ms())
+        pump_webrtc_and_agents(mut d, nk_now_ms())
+        assert d.native_demo_jobs.len() == 1
+        assert d.native_demo_jobs[0].job.dispatch_id == store && d.native_demo_jobs[0].role == .Aux
+        assert sa_offers(d, 0) == [front] && sa_offers(d, 1).is_empty()
+        nk_close(mut d, clients)
+    }
+}
+
+test "native Demo and Aux on separate tenants never cross, even with matching room names" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let .Some(d) = nk_daemon([nk_tenant("demo", "demo-frontdesk-preview", true), na_store("bravo")]) else { assert false; return }
+        let t = nk_now_ms()
+        for tenant in ["demo", "bravo"] { assert d.host.rooms.create_room(tenant, "lobby", default_room_limits(), t) }
+        let front = nk_create_dispatch(mut d, "demo", "lobby", "demo-frontdesk-preview", "visitor", t)
+        let store = nk_create_dispatch(mut d, "bravo", "lobby", "auxiliary-agent", "visitor", t)
+        pump_webrtc_and_agents(mut d, t)
+        let .Some(demo) = d.native_demo_job_for_room("demo", "lobby") else { assert false; return }
+        let .Some(aux) = d.native_demo_job_for_room("bravo", "lobby") else { assert false; return }
+        assert demo.role == .Demo && demo.display_name == "Demo" && demo.job.dispatch_id == front
+        assert aux.role == .Aux && aux.display_name == "Aux" && aux.job.dispatch_id == store
+
+        // Each takes its seat under its own tenant, whether or not that tenant runs the other.
+        for active in [demo.clone(), aux.clone()] {
+            let tenant = active.job.tenant_id.clone()
+            assert d.host.rooms.join_participant(np_claims(tenant, "visitor", "lobby"), "lobby", .Visitor, .Opus, t)
+            np_tick(mut d, t)
+            assert d.native_participant_joined(active)
+            // Held, but this visitor has no media connection to receive it.
+            let own = LkDataPacket { user: .Some(ni_user("lk.chat", "{}")) }
+            assert d.deliver_native_data(active, own, 0) == .NotReady
+        }
+
+        assert d.host.rooms.delete_room("bravo", "lobby")
+        pump_webrtc_and_agents(mut d, t)
+        assert d.native_demo_jobs.len() == 1 && d.native_demo_jobs[0].role == .Demo
+        nk_close(mut d, [])
+    }
+}
+
+test "native Demo and Aux take turns in one room, Demo first" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        for demo_older in [true, false] {
+            let .Some(d) = nk_daemon([na_shared(true, true)]) else { assert false; return }
+            let t = nk_now_ms()
+            assert d.host.rooms.create_room("shared", "room", default_room_limits(), t)
+            for agent in if demo_older { ["demo", "auxiliary-agent"] } else { ["auxiliary-agent", "demo"] } {
+                let _ = nk_create_dispatch(mut d, "shared", "room", agent, "visitor", t)
+            }
+            pump_webrtc_and_agents(mut d, t)
+            assert d.native_demo_jobs.len() == 1 && d.native_demo_jobs[0].role == .Demo
+            let first = d.native_demo_jobs[0].job.dispatch_id.clone()
+            assert d.end_native_participant(first, t)
+            pump_webrtc_and_agents(mut d, t)
+            assert d.native_demo_jobs.len() == 1 && d.native_demo_jobs[0].role == .Aux
+            nk_close(mut d, [])
+        }
+    }
+}
+
+test "native Demo and Aux on one key each seat, hear and answer only their own visitor" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let .Some(d) = nk_daemon([na_shared(true, true)]) else { assert false; return }
+        // External workers under both names stay connected and idle.
+        let clients: Vec<i32> = [
+            nk_attach_worker(mut d, "shared", "demo", "old-demo"),
+            nk_attach_worker(mut d, "shared", "auxiliary-agent", "old-aux"),
+        ]
+        for idx in 2u64..4 {
+            let .Some(fd) = net_connect_ipv4("127.0.0.1", d.bound_port) else { assert false; return }
+            d.step(2000)
+            assert d.conns.len() == idx + 1
+            clients.push(fd)
+        }
+        let t = nk_now_ms()
+        let (front, store) = na_dispatch_both(mut d, t)
+        np_tick(mut d, t)
+        assert sa_offers(d, 0).is_empty() && sa_offers(d, 1).is_empty()
+        let .Some(demo) = d.native_demo_job_for_room("shared", "front") else { assert false; return }
+        let .Some(aux) = d.native_demo_job_for_room("shared", "store") else { assert false; return }
+        assert demo.job.dispatch_id == front && aux.job.dispatch_id == store
+        assert demo.participant_sid != aux.participant_sid
+        assert native_speaking_track(demo) != native_speaking_track(aux)
+
+        np_join(mut d, 2, "shared", "caller", "front", t)
+        np_join(mut d, 3, "shared", "shopper", "store", t)
+        for idx in 2u64..4 { ks_request(mut d, idx, ks_answer([], "recvonly")) }
+        np_tick(mut d, t)
+        for (active, idx, name) in [(demo.clone(), 2u64, "Demo"), (aux.clone(), 3u64, "Aux")] {
+            assert d.native_participant_joined(active)
+            let seen = np_seen(mut d, idx, clients[idx], active, 1)
+            assert seen.states == [2u32] && seen.offers == 1
+            let .Some(room) = d.host.rooms.get_room("shared", active.job.room_name) else { assert false; return }
+            let .Some(member) = room.participants.get_view(active.job.agent_identity) else { assert false; return }
+            assert member.name == name && member.role == .Agent && member.grant.agent
+            assert member.grant.room == active.job.room_name && !member.grant.room_admin
+        }
+
+        // Each role is ready only when its own visitor's transport is.
+        nd_accept(mut d, 3, false)
+        let .Some(shopper) = nd_connect(mut d, 3) else { assert false; return }
+        sync_native_inboxes(mut d)
+        let .Some(demo_box) = ni_inbox(d, front) else { assert false; return }
+        let .Some(aux_box) = ni_inbox(d, store) else { assert false; return }
+        assert d.native_inboxes[aux_box].can_hear && !d.native_inboxes[demo_box].can_hear
+        assert d.deliver_native_audio(aux, nd_frame(aux, 1), 0, t) == .Sent
+        assert d.deliver_native_audio(demo, nd_frame(demo, 1), 0, t) == .NotReady
+        assert nd_read_rtp(d, 3, shopper).len() == 1
+
+        // Neither may speak with the other's track or into the other's room.
+        assert d.deliver_native_audio(aux, nd_frame(demo, 2), 0, t) == .Refused
+        let strayed = aux.clone()
+        strayed.job.room_name = "front"
+        assert d.deliver_native_data(strayed, nd_chat("hello", 0), 0) == .NotHeld
+        // nd_chat names another room's agent and visitor.
+        assert d.deliver_native_data(aux, nd_chat("hello", 0), 0) == .Refused
+        let own = LkDataPacket { user: .Some(ni_user("lk.chat", "{\"text\":\"hello\"}")) }
+        assert d.deliver_native_data(aux, own, 0) == .Sent
+        assert nd_read_data(d, 3, shopper).len() == 1
+        assert np_heard_by(mut d, "shared", "front", "caller", 1) == [demo.job.agent_identity.clone()]
+        assert np_heard_by(mut d, "shared", "store", "shopper", 1) == [aux.job.agent_identity.clone()]
+
+        // Ending one leaves the other seated, and closing completes both.
+        assert d.host.dispatches.delete_dispatch("shared", front)
+        np_tick(mut d, t)
+        assert np_members(d, "shared", "front") == ["caller"]
+        assert ni_inbox(d, front).is_none() && ni_inbox(d, store).is_some()
+        assert d.native_participant_joined(aux)
+        shopper.close()
+        nk_close(mut d, clients)
+        assert d.native_demo_jobs.is_empty() && d.native_inboxes.is_empty()
+        assert nk_dispatch_state(d, "shared", "store", store) == .Some(.Completed)
+    }
+}

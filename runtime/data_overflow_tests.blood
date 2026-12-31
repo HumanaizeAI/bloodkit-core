@@ -1,0 +1,126 @@
+// Offline regression tests for a participant whose data channel does not drain. The queue is
+// bounded, so a reliable message that cannot be kept must end the session, not vanish.
+namespace bloodkit_runtime
+
+// Queue `count` one-byte messages for a connection, as the host would.
+priv fn do_fill(mut d: BloodKitDaemon, idx: u64, count: u64, reliable: bool) {
+    for n in 0..count {
+        d.conns[idx].pending_dc_out.push(PendingDcMsg { data: [n.to_u8()], reliable: reliable })
+    }
+}
+
+// Publish one packet from connection 1 and let the host route it.
+priv fn do_publish(mut d: BloodKitDaemon, peer: WebRtcSession, reliable: bool) -> bool needs { NativeWebRtc, NativeNet } {
+    let wire = encode_data_packet(LkDataPacket { raw_oneof_field: 14u32, raw_oneof_bytes: [10u8, 1u8, 120u8] })
+    if peer.send_dc(wire.view_of(), reliable).is_none() { return false }
+    let .Some(server) = d.conns[1].pub_rtc else { return false }
+    for _ in 0..16 { ks_shuttle(server, peer) }
+    pump_webrtc_and_agents(mut d, ks_now_ms())
+    true
+}
+
+// Every Leave the client was sent. The host has closed the socket, so the read ends.
+priv fn do_leaves(client: i32) -> Vec<LkLeaveRequest> needs { NativeNet } {
+    let rx = std.bytes.Bytes.new()
+    while net_read_chunk(client, 100) is .Some(chunk) { rx.push_bytes(chunk.view_of()) }
+    let raw = rx.view_of()
+    let leaves: Vec<LkLeaveRequest> = []
+    let at = 0u64
+    while at < raw.len() {
+        let .Some((frame, used)) = decode_ws_frame(raw[at..]) else { break }
+        if decode_signal_response(frame.payload.view_of()) is .Some(.Leave(leave)) { leaves.push(leave) }
+        at += used
+    }
+    leaves
+}
+
+test "data overflow: a reliable message past the limit makes the client rejoin" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let .Some(d) = rr_test_daemon() else { assert false; return }
+        let visitor_fd = ks_join(mut d, "visitor", "call", false)
+        let agent_fd = ks_join(mut d, "guide", "call", true)
+        let .Some(agent) = ks_connect_publisher(mut d, 1) else { assert false; return }
+
+        // The last free slot is still usable.
+        do_fill(mut d, 0, 127, true)
+        assert do_publish(mut d, agent, true)
+        assert d.conns[0].pending_dc_out.len() == 128 && !d.conns[0].closed
+
+        assert do_publish(mut d, agent, true)
+        assert d.conns[0].pending_dc_out.len() == 128
+        assert d.conns[0].closed
+        assert !d.conns[1].closed
+
+        cleanup_closed_conns(mut d, ks_now_ms())
+        assert d.conns.len() == 1 && d.conns[0].identity == "guide"
+        let leaves = do_leaves(visitor_fd)
+        assert leaves.len() == 1
+        assert leaves[0].can_reconnect && leaves[0].action == 2
+        agent.close()
+        ks_close(mut d, [visitor_fd, agent_fd])
+    }
+}
+
+test "data overflow: lossy messages give way and never end a session" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let .Some(d) = rr_test_daemon() else { assert false; return }
+        let visitor_fd = ks_join(mut d, "visitor", "call", false)
+        let agent_fd = ks_join(mut d, "guide", "call", true)
+        let .Some(agent) = ks_connect_publisher(mut d, 1) else { assert false; return }
+
+        // Slot 100 holds the only lossy message. A reliable one takes its place, in order.
+        do_fill(mut d, 0, 100, true)
+        do_fill(mut d, 0, 1, false)
+        do_fill(mut d, 0, 27, true)
+        assert do_publish(mut d, agent, true)
+        assert !d.conns[0].closed && d.conns[0].pending_dc_out.len() == 128
+        for n in 0..128 { assert d.conns[0].pending_dc_out[n].reliable }
+        for n in 0..100 { assert d.conns[0].pending_dc_out[n].data == [n.to_u8()] }
+        for n in 0..27 { assert d.conns[0].pending_dc_out[100 + n].data == [n.to_u8()] }
+        assert d.conns[0].pending_dc_out[127].data.len() > 1
+
+        // Nothing is left to give way, so a lossy message is the one dropped.
+        assert do_publish(mut d, agent, false)
+        assert !d.conns[0].closed && d.conns[0].pending_dc_out.len() == 128
+        for n in 0..128 { assert d.conns[0].pending_dc_out[n].reliable }
+        agent.close()
+        ks_close(mut d, [visitor_fd, agent_fd])
+    }
+}
+
+test "data overflow: a sender that outruns the host keeps its delivered messages and rejoins" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let .Some(d) = rr_test_daemon() else { assert false; return }
+        let visitor_fd = ks_join(mut d, "visitor", "call", false)
+        let agent_fd = ks_join(mut d, "guide", "call", true)
+        let .Some(agent) = ks_connect_publisher(mut d, 1) else { assert false; return }
+        let .Some(server) = d.conns[1].pub_rtc else { assert false; return }
+
+        // 129 messages arrive before the host reads any of them.
+        for n in 0..129 {
+            let wire = encode_data_packet(LkDataPacket { raw_oneof_field: 14u32, raw_oneof_bytes: [n.to_u8()] })
+            assert agent.send_dc(wire.view_of(), true).is_some()
+            for _ in 0..4 { ks_shuttle(server, agent) }
+        }
+        assert server.stats().dc_received == 128
+
+        // The host reads 64 at a time and ends the session only at the gap.
+        pump_webrtc_and_agents(mut d, ks_now_ms())
+        assert d.conns[0].pending_dc_out.len() == 64 && !d.conns[1].closed
+        pump_webrtc_and_agents(mut d, ks_now_ms())
+        assert d.conns[1].closed && !d.conns[0].closed
+        assert d.conns[0].pending_dc_out.len() == 128
+        for n in 0..128 {
+            let .Some(got) = decode_data_packet(d.conns[0].pending_dc_out[n].data.view_of()) else { assert false; return }
+            assert got.raw_oneof_bytes == [n.to_u8()]
+        }
+
+        cleanup_closed_conns(mut d, ks_now_ms())
+        assert d.conns.len() == 1 && d.conns[0].identity == "visitor"
+        let leaves = do_leaves(agent_fd)
+        assert leaves.len() == 1
+        assert leaves[0].can_reconnect && leaves[0].action == 2
+        agent.close()
+        ks_close(mut d, [visitor_fd, agent_fd])
+    }
+}

@@ -1,0 +1,70 @@
+namespace bloodkit_runtime
+
+test "native inbox: reliable overflow leaves the other visitor's backlog and session intact" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let clients: Vec<i32> = []
+        let .Some(d) = np_setup(mut clients, 2) else { assert false; return }
+        let .Some(busy) = ni_room(mut d, "busy") else { assert false; return }
+        let .Some(normal) = ni_room(mut d, "normal") else { assert false; return }
+        let .Some(a) = ni_join(mut d, 0, "demo", "visitor", "busy", "PA_busy") else { assert false; return }
+        let .Some(b) = ni_join(mut d, 1, "demo", "visitor", "normal", "PA_normal") else { assert false; return }
+
+        ni_send(d, 1, b, ni_chunk(200u8), true)
+        for n in 0..128 {
+            ni_send(d, 0, a, ni_chunk(n.to_u8()), true)
+            if n % 32 == 31 { ni_step(mut d) }
+        }
+        assert ni_waiting(d, busy) == .Some((128, 0))
+        ni_send(d, 0, a, ni_chunk(128u8), true)
+        ni_send(d, 1, b, ni_chunk(201u8), true)
+        ni_step(mut d)
+
+        let batch = ni_take(mut d, normal)
+        assert batch.visitor_sid == "PA_normal" && ni_marks(batch) == [200u8, 201u8]
+        for packet in batch.data { assert packet.participant_sid == "PA_normal" }
+        assert d.conns.len() == 1 && d.conns[0].participant_sid == "PA_normal"
+
+        // The surviving connection moved to slot zero. Leave the overflow unread.
+        ni_send(d, 0, b, ni_chunk(202u8), true)
+        ni_step(mut d)
+        assert ni_marks(ni_take(mut d, normal)) == [202u8]
+        assert ni_read(mut d, busy.job.dispatch_id).outcome == .Overflowed
+        a.close()
+        b.close()
+        nk_close(mut d, clients)
+    }
+}
+
+test "native inbox: audio eviction is local and both visitors keep their own packets" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let clients: Vec<i32> = []
+        let .Some(d) = np_setup(mut clients, 2) else { assert false; return }
+        let .Some(busy) = ni_room(mut d, "busy") else { assert false; return }
+        let .Some(normal) = ni_room(mut d, "normal") else { assert false; return }
+        let .Some(a) = ni_join(mut d, 0, "demo", "visitor", "busy", "PA_busy") else { assert false; return }
+        let .Some(b) = ni_join(mut d, 1, "demo", "visitor", "normal", "PA_normal") else { assert false; return }
+        ni_microphone(mut d, 0)
+        ni_microphone(mut d, 1)
+
+        ni_send(d, 0, a, ni_chunk(11u8), true)
+        ni_send(d, 1, b, ni_chunk(22u8), true)
+        ni_speak(d, 1, b, 1u16, .Opus, move [0xf8u8, 22u8])
+        for n in 0..70 {
+            ni_speak(d, 0, a, (100 + n).to_u16(), .Opus, move [0xf8u8, 11u8])
+            if n == 69 { ni_speak(d, 1, b, 2u16, .Opus, move [0xf8u8, 22u8]) }
+            if n % 10 == 9 { ni_step(mut d) }
+        }
+
+        let quiet = ni_take(mut d, normal)
+        assert quiet.visitor_sid == "PA_normal" && ni_marks(quiet) == [22u8]
+        assert [f.sequence_number for f in quiet.audio] == [1u16, 2u16]
+        for frame in quiet.audio { assert frame.payload == [0xf8u8, 22u8] }
+        let loud = ni_take(mut d, busy)
+        assert loud.visitor_sid == "PA_busy" && ni_marks(loud) == [11u8]
+        assert [f.sequence_number for f in loud.audio] == [(106 + n).to_u16() for n in 0..64]
+        for frame in loud.audio { assert frame.payload == [0xf8u8, 11u8] }
+        a.close()
+        b.close()
+        nk_close(mut d, clients)
+    }
+}

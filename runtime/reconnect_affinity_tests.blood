@@ -1,0 +1,34 @@
+namespace bloodkit_runtime
+
+test "late visitor cleanup preserves the replacement socket and its room membership" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        for close_first in [false, true] {
+            let clients: Vec<i32> = []
+            let .Some(d) = np_setup(mut clients, 2) else { assert false; return }
+            let t = nk_now_ms()
+            np_join(mut d, 0, "bravo", "visitor", "call", t)
+            assert d.conns[0].joined_room && !d.conns[0].closed
+
+            // Both sockets are processed before the daemon sweeps closed connections.
+            // Either the old socket has already hit EOF or the full join evicts it.
+            if close_first { d.conns[0].closed = true }
+            np_join(mut d, 1, "bravo", "visitor", "call", t + 1)
+            assert d.conns[0].closed
+            assert d.conns[1].joined_room && !d.conns[1].closed
+            cleanup_closed_conns(mut d, t + 1)
+
+            assert d.conns.len() == 1
+            assert d.conns[0].participant_sid == "PA_np_1"
+            assert d.conns[0].joined_room && !d.conns[0].closed
+            assert np_members(d, "bravo", "call") == ["visitor"]
+            assert d.host.participants_active == 1
+
+            // The replacement's own disconnect must still release the seat.
+            d.conns[0].closed = true
+            cleanup_closed_conns(mut d, t + 2)
+            assert np_members(d, "bravo", "call").is_empty()
+            assert d.host.participants_active == 0
+            nk_close(mut d, clients)
+        }
+    }
+}

@@ -1,0 +1,205 @@
+// Offline regression tests for signaling backpressure: one client that stops reading must
+// not delay, corrupt or outlast its share of the daemon. Loopback sockets, no sleeps.
+namespace bloodkit_runtime
+
+priv fn slow_text(n: u64) -> str { "$n:${"x".repeat(32000)}" }
+
+// Send numbered messages until the client's socket is full and bytes wait in the queue.
+// Kernel buffers differ in size, so the count is measured. Returns the next number.
+priv fn slow_stall(mut d: BloodKitDaemon, idx: u64) -> u64 needs { NativeNet } {
+    let n = 0u64
+    while d.conns[idx].tx.is_empty() && n < 4096 {
+        assert send_text(mut d.conns[idx], slow_text(n))
+        n += 1
+    }
+    assert !d.conns[idx].tx.is_empty()
+    n
+}
+
+// Let the client read again while the daemon runs, until every queue is empty.
+priv fn slow_resume(mut d: BloodKitDaemon, client: i32, mut rx: std.bytes.Bytes) needs { NativeCrypto, NativeWebRtc, NativeNet } {
+    let rounds = 0u64
+    let busy = true
+    while busy && rounds < 10000 {
+        d.step(1)
+        while net_read_chunk(client, 0) is .Some(chunk) { rx.push_bytes(chunk.view_of()) }
+        busy = !d.draining.is_empty()
+        for c in d.conns { if !c.tx.is_empty() { busy = true } }
+        rounds += 1
+    }
+    assert !busy
+    while net_read_chunk(client, 100) is .Some(chunk) { rx.push_bytes(chunk.view_of()) }
+}
+
+// Check that raw starts with whole messages 0..count in order. Returns what follows them.
+priv fn slow_check_order(raw: [u8], count: u64) -> [u8] {
+    let at = 0u64
+    for n in 0..count {
+        let .Some((frame, used)) = decode_ws_frame(raw[at..]) else { assert false; return raw }
+        assert frame.opcode == .Text
+        assert body_as_str(frame.payload.view_of()) == .Some(slow_text(n))
+        at += used
+    }
+    raw[at..]
+}
+
+test "backpressure: others are served while a client stalls, and it later gets every message in order" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let .Some(d) = policy_daemon() else { assert false; return }
+        let clients: Vec<i32> = [
+            policy_attach(mut d, policy_visitor("north", "guest", "lobby"), .RtcWs),
+            policy_attach(mut d, policy_visitor("south", "guest", "lobby"), .RtcWs),
+        ]
+        let next = slow_stall(mut d, 0)
+        // Make room in the socket. Later messages must still queue behind the waiting bytes.
+        let rx = std.bytes.Bytes.new()
+        while net_read_chunk(clients[0], 0) is .Some(chunk) { rx.push_bytes(chunk.view_of()) }
+        for n in next..next + 5 { assert send_text(mut d.conns[0], slow_text(n)) }
+
+        let mask: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+        let ping = encode_ws_frame(.Ping, b"south", true, mask)
+        assert NativeNet.write_all(clients[1], ping.view_of()) == 1
+        let reply: Option<Vec<u8>> = .None
+        let tries = 0u64
+        while reply.is_none() && tries < 1000 {
+            d.step(20)
+            reply = net_read_chunk(clients[1], 0)
+            tries += 1
+        }
+        let .Some(raw) = reply else { assert false; return }
+        let .Some((pong, _)) = decode_ws_frame(raw.view_of()) else { assert false; return }
+        assert pong.opcode == .Pong && body_as_str(pong.payload.view_of()) == .Some("south")
+        assert !d.conns[0].closed
+
+        slow_resume(mut d, clients[0], mut rx)
+        assert slow_check_order(rx.view_of(), next + 5).is_empty()
+        assert d.conns.len() == 2
+        policy_shutdown(mut d, clients)
+    }
+}
+
+test "backpressure: a client past the limit is disconnected and its room is told" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let .Some(d) = policy_daemon() else { assert false; return }
+        let clients: Vec<i32> = [
+            policy_join(mut d, policy_visitor("north", "guest", "lobby")),
+            policy_join(mut d, policy_visitor("north", "guide", "lobby")),
+        ]
+        let sent = 0u64
+        while send_text(mut d.conns[0], slow_text(sent)) && sent < 4096 {
+            assert d.conns[0].tx.len() <= MAX_TX_BACKLOG
+            sent += 1
+        }
+        assert d.conns[0].closed && d.conns[0].tx_failed && d.conns[0].tx.is_empty()
+        // Nothing may follow the partial frame, not even a small message that would fit.
+        assert !send_text(mut d.conns[0], "late")
+
+        d.step(0)
+        assert d.conns.len() == 1 && d.conns[0].identity == "guide"
+        assert d.draining.is_empty()
+        let .Some(room) = d.host.rooms.get_room("north", "lobby") else { assert false; return }
+        assert !room.participants.contains("guest")
+
+        let rx = std.bytes.Bytes.new()
+        while net_read_chunk(clients[1], 100) is .Some(chunk) { rx.push_bytes(chunk.view_of()) }
+        let raw = rx.view_of()
+        let at = 0u64
+        let told = false
+        while at < raw.len() {
+            let .Some((frame, used)) = decode_ws_frame(raw[at..]) else { assert false; return }
+            if decode_signal_response(frame.payload.view_of()) is .Some(message) {
+                if message is .Update(update) {
+                    for p in update.participants { if p.identity == "guest" && p.state == 3 { told = true } }
+                }
+            }
+            at += used
+        }
+        assert told
+        policy_shutdown(mut d, clients)
+    }
+}
+
+test "backpressure: a write error ends the session at once" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let .Some(d) = policy_daemon() else { assert false; return }
+        let clients: Vec<i32> = [policy_attach(mut d, policy_visitor("north", "guest", "lobby"), .RtcWs)]
+        let fd = d.conns[0].fd
+        d.conns[0].fd = -1
+        assert !send_text(mut d.conns[0], "hello")
+        assert d.conns[0].closed && d.conns[0].tx.is_empty()
+        d.conns[0].fd = fd
+        policy_shutdown(mut d, clients)
+    }
+}
+
+test "backpressure: an ended session still delivers its queued Leave and Close" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let .Some(d) = policy_daemon() else { assert false; return }
+        let clients: Vec<i32> = [policy_attach(mut d, policy_visitor("north", "guest", "lobby"), .RtcWs)]
+        let count = slow_stall(mut d, 0)
+        evict_conn(mut d, 0, 4u32, policy_now_ms())
+        cleanup_closed_conns(mut d, NativeNet.now_ms())
+        assert d.conns.is_empty() && d.draining.len() == 1
+
+        let rx = std.bytes.Bytes.new()
+        slow_resume(mut d, clients[0], mut rx)
+        let rest = slow_check_order(rx.view_of(), count)
+        let .Some((first, used)) = decode_ws_frame(rest) else { assert false; return }
+        let .Some(.Leave(leave)) = decode_signal_response(first.payload.view_of()) else { assert false; return }
+        assert leave.reason == 4
+        let .Some((last, end)) = decode_ws_frame(rest[used..]) else { assert false; return }
+        assert last.opcode == .Close && used + end == rest.len()
+        // The daemon closed the socket itself, so the client reads end of stream.
+        let byte: [u8; 1] = [0u8]
+        assert NativeNet.read(clients[0], mut byte, 2000) == 0
+        policy_shutdown(mut d, clients)
+    }
+}
+
+test "backpressure: ended sessions are dropped at the deadline and above the count limit" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let .Some(d) = policy_daemon() else { assert false; return }
+        let clients: Vec<i32> = []
+        for i in 0..MAX_DRAINING + 1 {
+            clients.push(policy_attach(mut d, policy_visitor("north", "guest-$i", "lobby"), .RtcWs))
+        }
+        for i in 0..d.conns.len() {
+            d.conns[i].tx.push_bytes(b"unsent")
+            d.conns[i].closed = true
+        }
+        let now = policy_now_ms()
+        cleanup_closed_conns(mut d, now)
+        assert d.conns.is_empty() && d.draining.len() == MAX_DRAINING
+        pump_draining(mut d, b"", 0, now + DRAIN_TIMEOUT_MS - 1)
+        assert d.draining.len() == MAX_DRAINING
+        pump_draining(mut d, b"", 0, now + DRAIN_TIMEOUT_MS)
+        assert d.draining.is_empty()
+        policy_shutdown(mut d, clients)
+    }
+}
+
+test "backpressure: polling waits when nothing can be read or written" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let .Some(d) = policy_daemon() else { assert false; return }
+        let clients: Vec<i32> = [
+            policy_attach(mut d, policy_visitor("north", "guest", "lobby"), .RtcWs),
+            policy_attach(mut d, policy_visitor("south", "guest", "lobby"), .RtcWs),
+        ]
+        // The first session ends stalled with input nobody will read; the second is idle.
+        let _ = slow_stall(mut d, 0)
+        assert NativeNet.write_all(clients[0], b"ignored") == 1
+        d.conns[0].closed = true
+        cleanup_closed_conns(mut d, NativeNet.now_ms())
+        assert d.draining.len() == 1 && d.conns.len() == 1
+        // The kernel may still move bytes between its buffers, which ends a poll early, so
+        // look for one full wait. A loop that spins never has one.
+        let waited = false
+        for _ in 0..50 {
+            let start = NativeNet.now_ms()
+            d.step(10)
+            if NativeNet.now_ms() - start >= 9 { waited = true; break }
+        }
+        assert waited
+        policy_shutdown(mut d, clients)
+    }
+}

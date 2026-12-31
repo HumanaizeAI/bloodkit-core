@@ -1,0 +1,70 @@
+// Independent receive-window experiment. Use one window per RTP sequence space.
+namespace bloodkit
+
+@derive(Copy)
+pub enum Arrival { First, Advance, Repair, Duplicate, Old, Ambiguous }
+
+@repr(C) @derive(Copy)
+pub struct SeqWindow {
+    pub base: u64 = 0,
+    pub high: u64 = 0,
+    pub history: u64 = 0,
+    pub missing: u64 = 0,
+}
+
+@derive(Copy)
+pub struct Window {
+    priv inner: SeqWindow = SeqWindow {},
+}
+
+pub fn new_window() -> Window { Window {} }
+pub fn Window.highest(w: Window) -> u64 { w.inner.high }
+pub fn Window.loss(w: Window) -> u64 { w.inner.missing }
+
+pub fn Window.observe(mut w: Window, seq: u16) -> Arrival {
+    w.inner.observe(seq)
+}
+
+pub fn SeqWindow.observe(mut w: SeqWindow, seq: u16) -> Arrival {
+    if w.history == 0 {
+        w.base = seq.to_u64()
+        w.high = w.base
+        w.history = 1
+        return .First
+    }
+    let delta = (65536u64 + seq.to_u64() - w.high % 65536) % 65536
+    if delta == 0 { return .Duplicate }
+    if delta == 32768 { return .Ambiguous }
+    if delta < 32768 {
+        w.history = if delta >= 64 { 1 } else { (w.history << delta) | 1 }
+        w.high += delta
+        w.missing += delta - 1
+        return .Advance
+    }
+    let age = 65536u64 - delta
+    if age >= 64 || age > w.high - w.base { return .Old }
+    let bit = 1u64 << age
+    if (w.history & bit) != 0 { return .Duplicate }
+    w.history = w.history | bit
+    w.missing -= 1
+    .Repair
+}
+
+test "rollover, late repair, duplicates and half-range ambiguity" {
+    let w = new_window()
+    assert w.observe(65534) is .First
+    assert w.observe(65533) is .Old
+    assert w.observe(1) is .Advance
+    assert w.highest() == 65537 && w.loss() == 2
+    assert w.observe(65535) is .Repair
+    assert w.observe(65535) is .Duplicate
+    assert w.loss() == 1
+    assert w.observe(0) is .Repair
+    assert w.observe(1) is .Duplicate
+    assert w.observe(32769) is .Ambiguous
+    assert w.highest() == 65537 && w.loss() == 0
+    assert w.observe(65) is .Advance
+    assert w.observe(1) is .Old
+    assert w.observe(2) is .Repair
+    assert w.highest() == 65601 && w.loss() == 62
+}

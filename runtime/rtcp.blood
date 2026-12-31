@@ -1,0 +1,495 @@
+// RFC 3550 RTCP compound packets, RFC 4585 NACK and PLI feedback, and the
+// SFU's per-source loss tracker. Input is already SRTCP-decrypted. Reduced-size
+// RTCP (RFC 5506) is accepted: a datagram need not start with SR or RR.
+namespace bloodkit_runtime
+
+pub fn rtcp_pt_sr() -> u8 { 200 }
+
+pub fn rtcp_pt_rr() -> u8 { 201 }
+
+pub fn rtcp_pt_sdes() -> u8 { 202 }
+
+pub fn rtcp_pt_bye() -> u8 { 203 }
+
+pub fn rtcp_pt_rtpfb() -> u8 { 205 }
+
+pub fn rtcp_pt_psfb() -> u8 { 206 }
+
+// RFC 5761 demultiplexing of RTCP from RTP on one transport.
+pub fn is_rtcp_packet(raw: [u8]) -> bool {
+    raw.len() >= 4 && raw[0] / 64 == 2 && raw[1] >= 192 && raw[1] <= 223
+}
+
+@derive(Copy, std.Eq)
+pub struct RtcpReportBlock {
+    pub ssrc: u32,
+    pub fraction_lost: u8,
+    // Signed 24 bits on the wire; marshalling saturates to that range.
+    pub cumulative_lost: i32,
+    pub highest_seq: u32,
+    pub jitter: u32,
+    pub lsr: u32,
+    pub dlsr: u32,
+}
+
+pub struct RtcpSenderReport {
+    pub sender_ssrc: u32,
+    pub ntp_sec: u32,
+    pub ntp_frac: u32,
+    pub rtp_timestamp: u32,
+    pub packet_count: u32,
+    pub octet_count: u32,
+    pub reports: Vec<RtcpReportBlock>,
+}
+
+pub struct RtcpReceiverReport {
+    pub sender_ssrc: u32,
+    pub reports: Vec<RtcpReportBlock>,
+}
+
+pub struct RtcpNack {
+    pub sender_ssrc: u32,
+    pub media_ssrc: u32,
+    pub missing_seqs: Vec<u16>,
+}
+
+@derive(Copy)
+pub struct RtcpPli {
+    pub sender_ssrc: u32,
+    pub media_ssrc: u32,
+}
+
+pub struct RtcpBye {
+    pub ssrcs: Vec<u32>,
+}
+
+pub enum RtcpPacket {
+    Sr { report: RtcpSenderReport },
+    Rr { report: RtcpReceiverReport },
+    Nack { nack: RtcpNack },
+    Pli { pli: RtcpPli },
+    Bye { bye: RtcpBye },
+    // A well-formed packet this module does not interpret (SDES, APP, REMB,
+    // TWCC, ...). The body is not retained.
+    Other { payload_type: u8, count_or_fmt: u8, body_len: u64 },
+}
+
+@derive(Copy, std.Eq)
+pub struct RtcpStats {
+    pub sr_received: u64 = 0,
+    pub rr_received: u64 = 0,
+    pub nack_received: u64 = 0,
+    pub pli_received: u64 = 0,
+    pub bye_received: u64 = 0,
+    pub rr_sent: u64 = 0,
+    pub nack_sent: u64 = 0,
+    // Rejected datagrams, not sub-packets.
+    pub malformed: u64 = 0,
+}
+
+// Parse a whole datagram. Any invalid sub-packet rejects all of it.
+pub fn parse_rtcp_compound(raw: [u8]) -> Option<Vec<RtcpPacket>> {
+    if raw.is_empty() { return .None }
+    let out: Vec<RtcpPacket> = []
+    let at = 0u64
+    while at < raw.len() {
+        if !is_rtcp_packet(raw[at..raw.len()]) { return .None }
+        let size = (rtcp_be(raw[at + 2..at + 4]) + 1) * 4
+        if size > raw.len() - at { return .None }
+        let end = at + size
+        if (raw[at] & 32) != 0 {
+            // RFC 3550 allows padding only on the last packet of a compound.
+            if end != raw.len() { return .None }
+            let padding = raw[end - 1].to_u64()
+            if padding == 0 || padding > size - 4 { return .None }
+            end -= padding
+        }
+        let .Some(packet) = rtcp_parse_one(raw[at + 1], raw[at] & 31, raw[at + 4..end]) else {
+            return .None
+        }
+        out.push(packet)
+        at += size
+    }
+    .Some(out)
+}
+
+// More than 31 report blocks spill into further RR packets (RFC 3550 6.4).
+priv fn marshal_rtcp_sr(sr: RtcpSenderReport) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let count = std.num.min(sr.reports.len(), 31u64)
+    rtcp_push_header(mut out, count, rtcp_pt_sr(), 6 + count * 6)
+    out.push_u32_be(sr.sender_ssrc)
+    out.push_u32_be(sr.ntp_sec)
+    out.push_u32_be(sr.ntp_frac)
+    out.push_u32_be(sr.rtp_timestamp)
+    out.push_u32_be(sr.packet_count)
+    out.push_u32_be(sr.octet_count)
+    for i in 0..count {
+        rtcp_push_block(mut out, sr.reports[i])
+    }
+    if sr.reports.len() > count {
+        rtcp_push_rr(mut out, sr.sender_ssrc, sr.reports[count..sr.reports.len()])
+    }
+    out.into_vec()
+}
+
+priv fn marshal_rtcp_rr(rr: RtcpReceiverReport) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    rtcp_push_rr(mut out, rr.sender_ssrc, rr.reports)
+    out.into_vec()
+}
+
+// Sequence numbers may be unordered, repeated and wrap past 65535. A Generic
+// NACK needs at least one entry, so an empty list yields no bytes.
+pub fn marshal_rtcp_nack(nack: RtcpNack) -> Vec<u8> {
+    let sorted = nack.missing_seqs.clone()
+    sorted.sort()
+    let seqs: Vec<u16> = []
+    for seq in sorted {
+        if seqs.is_empty() || seqs[seqs.len() - 1] != seq { seqs.push(seq) }
+    }
+    if seqs.is_empty() { return [] }
+
+    // Start after the widest circular gap so a run across rollover stays whole.
+    let count = seqs.len()
+    let start = 0u64
+    let widest = 0u64
+    for i in 0..count {
+        let gap = rtcp_distance(seqs[(i + count - 1) % count], seqs[i])
+        if gap > widest {
+            widest = gap
+            start = i
+        }
+    }
+
+    let fci = std.bytes.Bytes.new()
+    let entries = 0u64
+    let pid = seqs[start]
+    let blp = 0u64
+    for step in 1..count {
+        let seq = seqs[(start + step) % count]
+        let ahead = rtcp_distance(pid, seq)
+        if ahead <= 16 {
+            blp = blp | (1u64 << (ahead - 1))
+        } else {
+            fci.push_u16_be(pid)
+            fci.push_u16_be(blp.to_u16())
+            entries += 1
+            pid = seq
+            blp = 0
+        }
+    }
+    fci.push_u16_be(pid)
+    fci.push_u16_be(blp.to_u16())
+    entries += 1
+
+    let out = std.bytes.Bytes.with_capacity(12 + entries * 4)
+    rtcp_push_header(mut out, 1, rtcp_pt_rtpfb(), 2 + entries)
+    out.push_u32_be(nack.sender_ssrc)
+    out.push_u32_be(nack.media_ssrc)
+    out.push_bytes(fci.view_of())
+    out.into_vec()
+}
+
+priv fn marshal_rtcp_pli(pli: RtcpPli) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(12)
+    rtcp_push_header(mut out, 1, rtcp_pt_psfb(), 2)
+    out.push_u32_be(pli.sender_ssrc)
+    out.push_u32_be(pli.media_ssrc)
+    out.into_vec()
+}
+
+// More than 31 sources are split over several BYE packets. No reason text.
+priv fn marshal_rtcp_bye(bye: RtcpBye) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let at = 0u64
+    while true {
+        let count = std.num.min(bye.ssrcs.len() - at, 31u64)
+        rtcp_push_header(mut out, count, rtcp_pt_bye(), count)
+        for i in at..at + count {
+            out.push_u32_be(bye.ssrcs[i])
+        }
+        at += count
+        if at == bye.ssrcs.len() { break }
+    }
+    out.into_vec()
+}
+
+// `Other` entries are omitted because their bodies were not retained.
+priv fn marshal_rtcp_compound(packets: Vec<RtcpPacket>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for packet in packets {
+        match packet {
+            .Sr { report } => { out.push_bytes(marshal_rtcp_sr(report)) },
+            .Rr { report } => { out.push_bytes(marshal_rtcp_rr(report)) },
+            .Nack { nack } => { out.push_bytes(marshal_rtcp_nack(nack)) },
+            .Pli { pli } => { out.push_bytes(marshal_rtcp_pli(pli)) },
+            .Bye { bye } => { out.push_bytes(marshal_rtcp_bye(bye)) },
+            .Other { .. } => {},
+        }
+    }
+    out.into_vec()
+}
+
+// One observe_rtp call reports at most this many of the newest missing packets,
+// so a large sequence jump cannot turn into a NACK storm.
+pub fn rtcp_max_new_missing() -> u64 { 512 }
+
+@derive(Copy)
+priv struct RtcpSource {
+    ssrc: u32,
+    window: bloodkit.Window,
+    first_seq: u64,
+    // Expected and lost totals at the previous receiver report.
+    prior_expected: u64,
+    prior_lost: u64,
+}
+
+// Receive state for the media sources of one peer. Use one tracker per peer:
+// SSRCs are only unique within a transport.
+pub struct RtcpTracker {
+    pub local_ssrc: u32,
+    priv sources: Vec<RtcpSource>,
+    priv counters: RtcpStats,
+}
+
+pub fn RtcpTracker.new(local_ssrc: u32) -> RtcpTracker {
+    RtcpTracker { local_ssrc: local_ssrc, sources: [], counters: RtcpStats {} }
+}
+
+pub fn RtcpTracker.stats(t: RtcpTracker) -> RtcpStats { t.counters }
+
+// Returns the sequence numbers this packet newly revealed as missing, oldest
+// first. Late, repeated and ambiguous packets reveal nothing.
+pub fn RtcpTracker.observe_rtp(mut t: RtcpTracker, media_ssrc: u32, seq: u16) -> Vec<u16> {
+    let missing: Vec<u16> = []
+    let slot = 0u64
+    if t.sources.find_index({ s => s.ssrc == media_ssrc }) is .Some(found) {
+        slot = found
+    } else {
+        slot = t.sources.len()
+        t.sources.push(RtcpSource {
+            ssrc: media_ssrc,
+            window: bloodkit.new_window(),
+            first_seq: seq.to_u64(),
+            prior_expected: 0,
+            prior_lost: 0,
+        })
+    }
+    let window = t.sources[slot].window
+    let before = window.highest()
+    let arrival = window.observe(seq)
+    t.sources[slot].window = window
+    match arrival {
+        .Advance => {
+            let high = window.highest()
+            let from = before + 1
+            if high - from > rtcp_max_new_missing() { from = high - rtcp_max_new_missing() }
+            for extended in from..high {
+                missing.push((extended % 65536).to_u16())
+            }
+        },
+        .First | .Repair | .Duplicate | .Old | .Ambiguous => {},
+    }
+    missing
+}
+
+// Parse and count inbound feedback. A BYE also forgets the sources it names.
+pub fn RtcpTracker.ingest_rtcp(mut t: RtcpTracker, raw: [u8]) -> Option<Vec<RtcpPacket>> {
+    let .Some(packets) = parse_rtcp_compound(raw) else {
+        t.counters.malformed += 1
+        return .None
+    }
+    for packet in packets {
+        match packet {
+            .Sr { .. } => { t.counters.sr_received += 1 },
+            .Rr { .. } => { t.counters.rr_received += 1 },
+            .Nack { .. } => { t.counters.nack_received += 1 },
+            .Pli { .. } => { t.counters.pli_received += 1 },
+            .Bye { bye } => {
+                t.counters.bye_received += 1
+                for ssrc in bye.ssrcs {
+                    t.sources.retain { s => s.ssrc != ssrc }
+                }
+            },
+            .Other { .. } => {},
+        }
+    }
+    .Some(packets)
+}
+
+// A compound RR, followed by a NACK when `missing` is not empty. The RR has no
+// report block for a source never observed. Jitter, LSR and DLSR are zero:
+// this module reads no clock.
+pub fn RtcpTracker.build_rr_and_nack(
+    mut t: RtcpTracker, media_ssrc: u32, missing: Vec<u16>,
+) -> Vec<u8> {
+    let reports: Vec<RtcpReportBlock> = []
+    if t.sources.find_index({ s => s.ssrc == media_ssrc }) is .Some(slot) {
+        let high = t.sources[slot].window.highest()
+        let lost = t.sources[slot].window.loss()
+        let expected = high - t.sources[slot].first_seq + 1
+        let span = expected - t.sources[slot].prior_expected
+        let fraction = 0u64
+        if span > 0 && lost > t.sources[slot].prior_lost {
+            fraction = std.num.min((lost - t.sources[slot].prior_lost) * 256 / span, 255u64)
+        }
+        t.sources[slot].prior_expected = expected
+        t.sources[slot].prior_lost = lost
+        reports.push(RtcpReportBlock {
+            ssrc: media_ssrc,
+            fraction_lost: fraction.to_u8(),
+            cumulative_lost: std.num.min(lost, 8388607u64).to_i32(),
+            highest_seq: (high % 4294967296).to_u32(),
+            jitter: 0,
+            lsr: 0,
+            dlsr: 0,
+        })
+    }
+
+    let out = std.bytes.Bytes.new()
+    rtcp_push_rr(mut out, t.local_ssrc, reports)
+    t.counters.rr_sent += 1
+    let nack = marshal_rtcp_nack(RtcpNack {
+        sender_ssrc: t.local_ssrc,
+        media_ssrc: media_ssrc,
+        missing_seqs: missing.clone(),
+    })
+    if !nack.is_empty() {
+        out.push_bytes(nack)
+        t.counters.nack_sent += 1
+    }
+    out.into_vec()
+}
+
+// `body` excludes the four-byte header and any padding.
+priv fn rtcp_parse_one(payload_type: u8, count: u8, body: [u8]) -> Option<RtcpPacket> {
+    let size = body.len()
+    let blocks = count.to_u64()
+    if payload_type == rtcp_pt_sr() {
+        // Bytes past the report blocks are profile extensions.
+        if size < 24 + blocks * 24 { return .None }
+        return .Some(RtcpPacket.Sr { report: RtcpSenderReport {
+            sender_ssrc: rtcp_u32(body, 0),
+            ntp_sec: rtcp_u32(body, 4),
+            ntp_frac: rtcp_u32(body, 8),
+            rtp_timestamp: rtcp_u32(body, 12),
+            packet_count: rtcp_u32(body, 16),
+            octet_count: rtcp_u32(body, 20),
+            reports: rtcp_parse_blocks(body[24..24 + blocks * 24]),
+        } })
+    }
+    if payload_type == rtcp_pt_rr() {
+        if size < 4 + blocks * 24 { return .None }
+        return .Some(RtcpPacket.Rr { report: RtcpReceiverReport {
+            sender_ssrc: rtcp_u32(body, 0),
+            reports: rtcp_parse_blocks(body[4..4 + blocks * 24]),
+        } })
+    }
+    if payload_type == rtcp_pt_bye() {
+        // Anything after the sources is the optional reason text.
+        if size < blocks * 4 { return .None }
+        let ssrcs: Vec<u32> = []
+        for i in 0..blocks {
+            ssrcs.push(rtcp_u32(body, i * 4))
+        }
+        return .Some(RtcpPacket.Bye { bye: RtcpBye { ssrcs: ssrcs } })
+    }
+    if payload_type == rtcp_pt_rtpfb() && count == 1 {
+        if size < 12 || (size - 8) % 4 != 0 { return .None }
+        let missing: Vec<u16> = []
+        for i in 0..(size - 8) / 4 {
+            let at = 8 + i * 4
+            let pid = rtcp_be(body[at..at + 2])
+            let blp = rtcp_be(body[at + 2..at + 4])
+            missing.push(pid.to_u16())
+            for bit in 0u64..16 {
+                if (blp & (1u64 << bit)) != 0 {
+                    missing.push(((pid + 1 + bit) % 65536).to_u16())
+                }
+            }
+        }
+        return .Some(RtcpPacket.Nack { nack: RtcpNack {
+            sender_ssrc: rtcp_u32(body, 0),
+            media_ssrc: rtcp_u32(body, 4),
+            missing_seqs: missing,
+        } })
+    }
+    if payload_type == rtcp_pt_psfb() && count == 1 {
+        if size != 8 { return .None }
+        return .Some(RtcpPacket.Pli { pli: RtcpPli {
+            sender_ssrc: rtcp_u32(body, 0),
+            media_ssrc: rtcp_u32(body, 4),
+        } })
+    }
+    .Some(RtcpPacket.Other { payload_type: payload_type, count_or_fmt: count, body_len: size })
+}
+
+priv fn rtcp_parse_blocks(raw: [u8]) -> Vec<RtcpReportBlock> {
+    let out: Vec<RtcpReportBlock> = []
+    for i in 0..raw.len() / 24 {
+        let at = i * 24
+        let lost = rtcp_be(raw[at + 5..at + 8]).to_i64()
+        if lost >= 8388608 { lost -= 16777216 }
+        out.push(RtcpReportBlock {
+            ssrc: rtcp_u32(raw, at),
+            fraction_lost: raw[at + 4],
+            cumulative_lost: lost.to_i32(),
+            highest_seq: rtcp_u32(raw, at + 8),
+            jitter: rtcp_u32(raw, at + 12),
+            lsr: rtcp_u32(raw, at + 16),
+            dlsr: rtcp_u32(raw, at + 20),
+        })
+    }
+    out
+}
+
+// `words` is the RTCP length field: 32-bit words after the header.
+priv fn rtcp_push_header(mut out: std.bytes.Bytes, count: u64, payload_type: u8, words: u64) {
+    out.push_byte(128 + count.to_u8())
+    out.push_byte(payload_type)
+    out.push_u16_be(words.to_u16())
+}
+
+priv fn rtcp_push_block(mut out: std.bytes.Bytes, block: RtcpReportBlock) {
+    let lost = std.num.clamp(block.cumulative_lost.to_i64(), -8388608i64, 8388607i64)
+    if lost < 0 { lost += 16777216 }
+    out.push_u32_be(block.ssrc)
+    out.push_byte(block.fraction_lost)
+    out.push_u24_be(lost.to_u32())
+    out.push_u32_be(block.highest_seq)
+    out.push_u32_be(block.jitter)
+    out.push_u32_be(block.lsr)
+    out.push_u32_be(block.dlsr)
+}
+
+priv fn rtcp_push_rr(mut out: std.bytes.Bytes, sender_ssrc: u32, reports: [RtcpReportBlock]) {
+    let at = 0u64
+    while true {
+        let count = std.num.min(reports.len() - at, 31u64)
+        rtcp_push_header(mut out, count, rtcp_pt_rr(), 1 + count * 6)
+        out.push_u32_be(sender_ssrc)
+        for i in at..at + count {
+            rtcp_push_block(mut out, reports[i])
+        }
+        at += count
+        if at == reports.len() { break }
+    }
+}
+
+// Forward distance from one sequence number to another, modulo 65536.
+priv fn rtcp_distance(from: u16, to: u16) -> u64 {
+    (65536u64 + to.to_u64() - from.to_u64()) % 65536
+}
+
+priv fn rtcp_be(raw: [u8]) -> u64 {
+    let value = 0u64
+    for byte in raw {
+        value = value * 256 + byte.to_u64()
+    }
+    value
+}
+
+priv fn rtcp_u32(raw: [u8], at: u64) -> u32 {
+    rtcp_be(raw[at..at + 4]).to_u32()
+}

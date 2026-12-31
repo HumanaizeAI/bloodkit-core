@@ -1,0 +1,2230 @@
+// LiveKit protocol v1.49.0. Unknown fields are skipped, not retained.
+namespace bloodkit_runtime
+
+@derive(std.Eq)
+pub struct LkCodec {
+    pub mime: str = "",
+    pub fmtp_line: str = "",
+}
+
+pub fn encode_codec(msg: LkCodec) -> Vec<u8> {
+    let w = ProtoWriter.new()
+    w.write_string_field(1, msg.mime)
+    w.write_string_field(2, msg.fmtp_line)
+    ProtoWriter.finish(move w)
+}
+
+priv fn decode_codec(raw: [u8]) -> Option<LkCodec> {
+    let r = ProtoReader.new(raw)
+    let msg = LkCodec {}
+    while r.has_more() {
+        let .Some(tag) = r.read_tag() else { return .None }
+        match tag {
+            (1, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.mime = move v
+            },
+            (2, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.fmtp_line = move v
+            },
+            _ => { if !r.skip_field(tag.1) { return .None } },
+        }
+    }
+    .Some(move msg)
+}
+
+@derive(std.Eq)
+pub struct LkParticipantPermission {
+    pub can_subscribe: bool = false,
+    pub can_publish: bool = false,
+    pub can_publish_data: bool = false,
+    // TrackSource values, all below 128, so each one is its own packed varint.
+    pub can_publish_sources: Vec<u8> = [],
+    pub can_update_metadata: bool = false,
+    pub agent: bool = false,
+}
+
+pub fn encode_participant_permission(msg: LkParticipantPermission) -> Vec<u8> {
+    let w = ProtoWriter.new()
+    w.write_bool_field(1, msg.can_subscribe)
+    w.write_bool_field(2, msg.can_publish)
+    w.write_bool_field(3, msg.can_publish_data)
+    if !msg.can_publish_sources.is_empty() { w.write_bytes_field(9, msg.can_publish_sources) }
+    w.write_bool_field(10, msg.can_update_metadata)
+    w.write_bool_field(11, msg.agent)
+    ProtoWriter.finish(move w)
+}
+
+priv fn decode_participant_permission(raw: [u8]) -> Option<LkParticipantPermission> {
+    let r = ProtoReader.new(raw)
+    let msg = LkParticipantPermission {}
+    while r.has_more() {
+        let .Some(tag) = r.read_tag() else { return .None }
+        match tag {
+            (1, 0) => {
+                let .Some(v) = r.read_varint() else { return .None }
+                msg.can_subscribe = v != 0
+            },
+            (2, 0) => {
+                let .Some(v) = r.read_varint() else { return .None }
+                msg.can_publish = v != 0
+            },
+            (3, 0) => {
+                let .Some(v) = r.read_varint() else { return .None }
+                msg.can_publish_data = v != 0
+            },
+            (9, 2) => {
+                let .Some(v) = r.read_bytes() else { return .None }
+                msg.can_publish_sources = move v
+            },
+            (10, 0) => {
+                let .Some(v) = r.read_varint() else { return .None }
+                msg.can_update_metadata = v != 0
+            },
+            (11, 0) => {
+                let .Some(v) = r.read_varint() else { return .None }
+                msg.agent = v != 0
+            },
+            _ => { if !r.skip_field(tag.1) { return .None } },
+        }
+    }
+    .Some(move msg)
+}
+
+@derive(std.Eq)
+pub struct LkTrackInfo {
+    pub sid: str = "",
+    pub track_type: u32 = 0,
+    pub name: str = "",
+    pub muted: bool = false,
+    pub source: u32 = 0,
+    pub mime_type: str = "",
+    pub mid: str = "",
+    pub stereo: bool = false,
+    pub disable_red: bool = false,
+    pub stream: str = "",
+}
+
+pub fn encode_track_info(msg: LkTrackInfo) -> Vec<u8> {
+    let w = ProtoWriter.new()
+    w.write_string_field(1, msg.sid)
+    w.write_u32_field(2, msg.track_type)
+    w.write_string_field(3, msg.name)
+    w.write_bool_field(4, msg.muted)
+    w.write_u32_field(9, msg.source)
+    w.write_string_field(11, msg.mime_type)
+    w.write_string_field(12, msg.mid)
+    w.write_bool_field(14, msg.stereo)
+    w.write_bool_field(15, msg.disable_red)
+    w.write_string_field(17, msg.stream)
+    ProtoWriter.finish(move w)
+}
+
+priv fn decode_track_info(raw: [u8]) -> Option<LkTrackInfo> {
+    let r = ProtoReader.new(raw)
+    let msg = LkTrackInfo {}
+    while r.has_more() {
+        let .Some(tag) = r.read_tag() else { return .None }
+        match tag {
+            (1, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.sid = move v
+            },
+            (2, 0) => {
+                let .Some(v) = r.read_varint() else { return .None }
+                msg.track_type = (v & 0xffffffff).to_u32()
+            },
+            (3, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.name = move v
+            },
+            (4, 0) => {
+                let .Some(v) = r.read_varint() else { return .None }
+                msg.muted = v != 0
+            },
+            (9, 0) => {
+                let .Some(v) = r.read_varint() else { return .None }
+                msg.source = (v & 0xffffffff).to_u32()
+            },
+            (11, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.mime_type = move v
+            },
+            (12, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.mid = move v
+            },
+            (14, 0) => {
+                let .Some(v) = r.read_varint() else { return .None }
+                msg.stereo = v != 0
+            },
+            (15, 0) => {
+                let .Some(v) = r.read_varint() else { return .None }
+                msg.disable_red = v != 0
+            },
+            (17, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.stream = move v
+            },
+            _ => { if !r.skip_field(tag.1) { return .None } },
+        }
+    }
+    .Some(move msg)
+}
+
+@derive(std.Eq)
+pub struct LkParticipantInfo {
+    pub sid: str = "",
+    pub identity: str = "",
+    pub state: u32 = 0,
+    pub tracks: Vec<LkTrackInfo> = [],
+    pub metadata: str = "",
+    pub joined_at: i64 = 0,
+    pub name: str = "",
+    pub version: u32 = 0,
+    pub permission: Option<LkParticipantPermission> = .None,
+    pub is_publisher: bool = false,
+    pub kind: u32 = 0,
+    pub attributes: Vec<(str, str)> = [],
+}
+
+pub fn encode_participant_info(msg: LkParticipantInfo) -> Vec<u8> {
+    let w = ProtoWriter.new()
+    w.write_string_field(1, msg.sid)
+    w.write_string_field(2, msg.identity)
+    w.write_u32_field(3, msg.state)
+    for item in msg.tracks { w.write_message_field(4, encode_track_info(item)) }
+    w.write_string_field(5, msg.metadata)
+    w.write_i64_field(6, msg.joined_at)
+    w.write_string_field(9, msg.name)
+    w.write_u32_field(10, msg.version)
+    if msg.permission is .Some(item) { w.write_message_field(11, encode_participant_permission(item)) }
+    w.write_bool_field(13, msg.is_publisher)
+    w.write_u32_field(14, msg.kind)
+    for kv in msg.attributes { w.write_string_map_entry(15, kv.0, kv.1) }
+    ProtoWriter.finish(move w)
+}
+
+priv fn decode_participant_info(raw: [u8]) -> Option<LkParticipantInfo> {
+    let r = ProtoReader.new(raw)
+    let msg = LkParticipantInfo {}
+    while r.has_more() {
+        let .Some(tag) = r.read_tag() else { return .None }
+        match tag {
+            (1, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.sid = move v
+            },
+            (2, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.identity = move v
+            },
+            (3, 0) => {
+                let .Some(v) = r.read_varint() else { return .None }
+                msg.state = (v & 0xffffffff).to_u32()
+            },
+            (4, 2) => {
+                let .Some(v) = proto_frame(mut r) else { return .None }
+                let .Some(nested) = decode_track_info(v) else { return .None }
+                msg.tracks.push(move nested)
+            },
+            (5, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.metadata = move v
+            },
+            (6, 0) => {
+                let .Some(v) = r.read_varint() else { return .None }
+                msg.joined_at = proto_i64(v)
+            },
+            (9, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.name = move v
+            },
+            (10, 0) => {
+                let .Some(v) = r.read_varint() else { return .None }
+                msg.version = (v & 0xffffffff).to_u32()
+            },
+            (11, 2) => {
+                let .Some(v) = proto_frame(mut r) else { return .None }
+                let .Some(nested) = decode_participant_permission(v) else { return .None }
+                msg.permission = .Some(move nested)
+            },
+            (13, 0) => {
+                let .Some(v) = r.read_varint() else { return .None }
+                msg.is_publisher = v != 0
+            },
+            (14, 0) => {
+                let .Some(v) = r.read_varint() else { return .None }
+                msg.kind = (v & 0xffffffff).to_u32()
+            },
+            (15, 2) => {
+                let .Some(kv) = r.read_string_map_entry() else { return .None }
+                msg.attributes.push(move kv)
+            },
+            _ => { if !r.skip_field(tag.1) { return .None } },
+        }
+    }
+    .Some(move msg)
+}
+
+@derive(std.Eq)
+pub struct LkRoom {
+    pub sid: str = "",
+    pub name: str = "",
+    pub empty_timeout: u32 = 0,
+    pub max_participants: u32 = 0,
+    pub creation_time: i64 = 0,
+    pub enabled_codecs: Vec<LkCodec> = [],
+    pub metadata: str = "",
+    pub num_participants: u32 = 0,
+    pub num_publishers: u32 = 0,
+    pub departure_timeout: u32 = 0,
+}
+
+pub fn encode_room(msg: LkRoom) -> Vec<u8> {
+    let w = ProtoWriter.new()
+    w.write_string_field(1, msg.sid)
+    w.write_string_field(2, msg.name)
+    w.write_u32_field(3, msg.empty_timeout)
+    w.write_u32_field(4, msg.max_participants)
+    w.write_i64_field(5, msg.creation_time)
+    for item in msg.enabled_codecs { w.write_message_field(7, encode_codec(item)) }
+    w.write_string_field(8, msg.metadata)
+    w.write_u32_field(9, msg.num_participants)
+    w.write_u32_field(11, msg.num_publishers)
+    w.write_u32_field(14, msg.departure_timeout)
+    ProtoWriter.finish(move w)
+}
+
+priv fn decode_room(raw: [u8]) -> Option<LkRoom> {
+    let r = ProtoReader.new(raw)
+    let msg = LkRoom {}
+    while r.has_more() {
+        let .Some(tag) = r.read_tag() else { return .None }
+        match tag {
+            (1, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.sid = move v
+            },
+            (2, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.name = move v
+            },
+            (3, 0) => {
+                let .Some(v) = r.read_varint() else { return .None }
+                msg.empty_timeout = (v & 0xffffffff).to_u32()
+            },
+            (4, 0) => {
+                let .Some(v) = r.read_varint() else { return .None }
+                msg.max_participants = (v & 0xffffffff).to_u32()
+            },
+            (5, 0) => {
+                let .Some(v) = r.read_varint() else { return .None }
+                msg.creation_time = proto_i64(v)
+            },
+            (7, 2) => {
+                let .Some(v) = proto_frame(mut r) else { return .None }
+                let .Some(nested) = decode_codec(v) else { return .None }
+                msg.enabled_codecs.push(move nested)
+            },
+            (8, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.metadata = move v
+            },
+            (9, 0) => {
+                let .Some(v) = r.read_varint() else { return .None }
+                msg.num_participants = (v & 0xffffffff).to_u32()
+            },
+            (11, 0) => {
+                let .Some(v) = r.read_varint() else { return .None }
+                msg.num_publishers = (v & 0xffffffff).to_u32()
+            },
+            (14, 0) => {
+                let .Some(v) = r.read_varint() else { return .None }
+                msg.departure_timeout = (v & 0xffffffff).to_u32()
+            },
+            _ => { if !r.skip_field(tag.1) { return .None } },
+        }
+    }
+    .Some(move msg)
+}
+
+@derive(std.Eq)
+pub struct LkUserPacket {
+    pub participant_sid: str = "",
+    pub payload: Vec<u8> = [],
+    pub destination_sids: Vec<str> = [],
+    pub topic: str = "",
+    pub participant_identity: str = "",
+    pub destination_identities: Vec<str> = [],
+}
+
+pub fn encode_user_packet(msg: LkUserPacket) -> Vec<u8> {
+    let w = ProtoWriter.new()
+    w.write_string_field(1, msg.participant_sid)
+    w.write_bytes_field(2, msg.payload)
+    for item in msg.destination_sids { w.write_message_field(3, item) }
+    w.write_string_field(4, msg.topic)
+    w.write_string_field(5, msg.participant_identity)
+    for item in msg.destination_identities { w.write_message_field(6, item) }
+    ProtoWriter.finish(move w)
+}
+
+pub fn decode_user_packet(raw: [u8]) -> Option<LkUserPacket> {
+    let r = ProtoReader.new(raw)
+    let msg = LkUserPacket {}
+    while r.has_more() {
+        let .Some(tag) = r.read_tag() else { return .None }
+        match tag {
+            (1, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.participant_sid = move v
+            },
+            (2, 2) => {
+                let .Some(v) = r.read_bytes() else { return .None }
+                msg.payload = move v
+            },
+            (3, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.destination_sids.push(move v)
+            },
+            (4, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.topic = move v
+            },
+            (5, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.participant_identity = move v
+            },
+            (6, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.destination_identities.push(move v)
+            },
+            _ => { if !r.skip_field(tag.1) { return .None } },
+        }
+    }
+    .Some(move msg)
+}
+
+@derive(std.Eq)
+pub struct LkDataPacket {
+    pub kind: u32 = 0,
+    pub participant_identity: str = "",
+    pub destination_identities: Vec<str> = [],
+    pub sequence: u32 = 0,
+    pub participant_sid: str = "",
+    pub user: Option<LkUserPacket> = .None,
+    pub raw_oneof_field: u32 = 0,
+    pub raw_oneof_bytes: Vec<u8> = [],
+}
+
+pub fn encode_data_packet(msg: LkDataPacket) -> Vec<u8> {
+    let w = ProtoWriter.new()
+    w.write_u32_field(1, msg.kind)
+    w.write_string_field(4, msg.participant_identity)
+    for item in msg.destination_identities { w.write_message_field(5, item) }
+    w.write_u32_field(16, msg.sequence)
+    w.write_string_field(17, msg.participant_sid)
+    if msg.user is .Some(item) {
+        w.write_message_field(2, encode_user_packet(item))
+    } else if msg.raw_oneof_field > 0 {
+        w.write_message_field(msg.raw_oneof_field, msg.raw_oneof_bytes.view_of())
+    }
+    ProtoWriter.finish(move w)
+}
+
+// DataPacket oneof field of a DataStream.Header; its topic names what the stream carries.
+pub fn data_stream_header_field() -> u32 { 13u32 }
+
+pub fn decode_stream_header_topic(raw: [u8]) -> Option<str> {
+    let r = ProtoReader.new(raw)
+    let topic = ""
+    while r.has_more() {
+        let .Some(tag) = r.read_tag() else { return .None }
+        if tag == (3, 2) {
+            let .Some(v) = r.read_string() else { return .None }
+            topic = move v
+        } else if !r.skip_field(tag.1) { return .None }
+    }
+    .Some(move topic)
+}
+
+pub fn decode_data_packet(raw: [u8]) -> Option<LkDataPacket> {
+    let r = ProtoReader.new(raw)
+    let msg = LkDataPacket {}
+    while r.has_more() {
+        let .Some(tag) = r.read_tag() else { return .None }
+        match tag {
+            (1, 0) => {
+                let .Some(v) = r.read_varint() else { return .None }
+                msg.kind = (v & 0xffffffff).to_u32()
+            },
+            (4, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.participant_identity = move v
+            },
+            (5, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.destination_identities.push(move v)
+            },
+            (16, 0) => {
+                let .Some(v) = r.read_varint() else { return .None }
+                msg.sequence = (v & 0xffffffff).to_u32()
+            },
+            (17, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.participant_sid = move v
+            },
+            (2, 2) => {
+                let .Some(v) = proto_frame(mut r) else { return .None }
+                let .Some(nested) = decode_user_packet(v) else { return .None }
+                msg.user = .Some(move nested)
+                msg.raw_oneof_field = 0
+                msg.raw_oneof_bytes = []
+            },
+            _ => {
+                // Preserve LiveKit RPC (10..12), DataStream (13..15), Transcription (7),
+                // ChatMessage (9), Speaker (3), SipDtmf (6), Metrics (8), Encrypted (18).
+                if tag.1 == 2 && (tag.0 == 3 || (tag.0 >= 6 && tag.0 <= 15) || tag.0 == 18) {
+                    let .Some(raw_bytes) = r.read_bytes() else { return .None }
+                    msg.user = .None
+                    msg.raw_oneof_field = tag.0
+                    msg.raw_oneof_bytes = move raw_bytes
+                } else if !r.skip_field(tag.1) { return .None }
+            },
+        }
+    }
+    .Some(move msg)
+}
+
+@derive(std.Eq)
+pub struct LkServerInfo {
+    pub edition: u32 = 0,
+    pub version: str = "",
+    pub protocol: i32 = 0,
+    pub r#region: str = "",
+    pub node_id: str = "",
+}
+
+pub fn encode_server_info(msg: LkServerInfo) -> Vec<u8> {
+    let w = ProtoWriter.new()
+    w.write_u32_field(1, msg.edition)
+    w.write_string_field(2, msg.version)
+    w.write_i32_field(3, msg.protocol)
+    w.write_string_field(4, msg.r#region)
+    w.write_string_field(5, msg.node_id)
+    ProtoWriter.finish(move w)
+}
+
+priv fn decode_server_info(raw: [u8]) -> Option<LkServerInfo> {
+    let r = ProtoReader.new(raw)
+    let msg = LkServerInfo {}
+    while r.has_more() {
+        let .Some(tag) = r.read_tag() else { return .None }
+        match tag {
+            (1, 0) => {
+                let .Some(v) = r.read_varint() else { return .None }
+                msg.edition = (v & 0xffffffff).to_u32()
+            },
+            (2, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.version = move v
+            },
+            (3, 0) => {
+                let .Some(v) = r.read_varint() else { return .None }
+                msg.protocol = proto_i32(v)
+            },
+            (4, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.r#region = move v
+            },
+            (5, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.node_id = move v
+            },
+            _ => { if !r.skip_field(tag.1) { return .None } },
+        }
+    }
+    .Some(move msg)
+}
+
+@derive(std.Eq)
+pub struct LkSessionDescription {
+    pub sdp_type: str = "",
+    pub sdp: str = "",
+    pub id: u32 = 0,
+    pub mid_to_track_id: Vec<(str, str)> = [],
+}
+
+pub fn encode_session_description(msg: LkSessionDescription) -> Vec<u8> {
+    let w = ProtoWriter.new()
+    w.write_string_field(1, msg.sdp_type)
+    w.write_string_field(2, msg.sdp)
+    w.write_u32_field(3, msg.id)
+    for kv in msg.mid_to_track_id { w.write_string_map_entry(4, kv.0, kv.1) }
+    ProtoWriter.finish(move w)
+}
+
+pub fn decode_session_description(raw: [u8]) -> Option<LkSessionDescription> {
+    let r = ProtoReader.new(raw)
+    let msg = LkSessionDescription {}
+    while r.has_more() {
+        let .Some(tag) = r.read_tag() else { return .None }
+        match tag {
+            (1, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.sdp_type = move v
+            },
+            (2, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.sdp = move v
+            },
+            (3, 0) => {
+                let .Some(v) = r.read_varint() else { return .None }
+                msg.id = (v & 0xffffffff).to_u32()
+            },
+            (4, 2) => {
+                let .Some(kv) = r.read_string_map_entry() else { return .None }
+                msg.mid_to_track_id.push(move kv)
+            },
+            _ => { if !r.skip_field(tag.1) { return .None } },
+        }
+    }
+    .Some(move msg)
+}
+
+@derive(std.Eq)
+pub struct LkTrickleRequest {
+    pub candidate_init: str = "",
+    pub target: u32 = 0,
+    pub final_cand: bool = false,
+}
+
+pub fn encode_trickle_request(msg: LkTrickleRequest) -> Vec<u8> {
+    let w = ProtoWriter.new()
+    w.write_string_field(1, msg.candidate_init)
+    w.write_u32_field(2, msg.target)
+    w.write_bool_field(3, msg.final_cand)
+    ProtoWriter.finish(move w)
+}
+
+pub fn decode_trickle_request(raw: [u8]) -> Option<LkTrickleRequest> {
+    let r = ProtoReader.new(raw)
+    let msg = LkTrickleRequest {}
+    while r.has_more() {
+        let .Some(tag) = r.read_tag() else { return .None }
+        match tag {
+            (1, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.candidate_init = move v
+            },
+            (2, 0) => {
+                let .Some(v) = r.read_varint() else { return .None }
+                msg.target = (v & 0xffffffff).to_u32()
+            },
+            (3, 0) => {
+                let .Some(v) = r.read_varint() else { return .None }
+                msg.final_cand = v != 0
+            },
+            _ => { if !r.skip_field(tag.1) { return .None } },
+        }
+    }
+    .Some(move msg)
+}
+
+@derive(std.Eq)
+pub struct LkIceServer {
+    pub urls: Vec<str> = [],
+    pub username: str = "",
+    pub credential: str = "",
+}
+
+pub fn encode_ice_server(msg: LkIceServer) -> Vec<u8> {
+    let w = ProtoWriter.new()
+    for item in msg.urls { w.write_message_field(1, item) }
+    w.write_string_field(2, msg.username)
+    w.write_string_field(3, msg.credential)
+    ProtoWriter.finish(move w)
+}
+
+priv fn decode_ice_server(raw: [u8]) -> Option<LkIceServer> {
+    let r = ProtoReader.new(raw)
+    let msg = LkIceServer {}
+    while r.has_more() {
+        let .Some(tag) = r.read_tag() else { return .None }
+        match tag {
+            (1, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.urls.push(move v)
+            },
+            (2, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.username = move v
+            },
+            (3, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.credential = move v
+            },
+            _ => { if !r.skip_field(tag.1) { return .None } },
+        }
+    }
+    .Some(move msg)
+}
+
+@derive(std.Eq)
+pub struct LkAddTrackRequest {
+    pub cid: str = "",
+    pub name: str = "",
+    pub track_type: u32 = 0,
+    pub muted: bool = false,
+    pub source: u32 = 0,
+    pub sid: str = "",
+    pub stereo: bool = false,
+    pub disable_red: bool = false,
+    pub stream: str = "",
+}
+
+priv fn encode_add_track_request(msg: LkAddTrackRequest) -> Vec<u8> {
+    let w = ProtoWriter.new()
+    w.write_string_field(1, msg.cid)
+    w.write_string_field(2, msg.name)
+    w.write_u32_field(3, msg.track_type)
+    w.write_bool_field(6, msg.muted)
+    w.write_u32_field(8, msg.source)
+    w.write_string_field(11, msg.sid)
+    w.write_bool_field(12, msg.stereo)
+    w.write_bool_field(13, msg.disable_red)
+    w.write_string_field(15, msg.stream)
+    ProtoWriter.finish(move w)
+}
+
+pub fn decode_add_track_request(raw: [u8]) -> Option<LkAddTrackRequest> {
+    let r = ProtoReader.new(raw)
+    let msg = LkAddTrackRequest {}
+    while r.has_more() {
+        let .Some(tag) = r.read_tag() else { return .None }
+        match tag {
+            (1, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.cid = move v
+            },
+            (2, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.name = move v
+            },
+            (3, 0) => {
+                let .Some(v) = r.read_varint() else { return .None }
+                msg.track_type = (v & 0xffffffff).to_u32()
+            },
+            (6, 0) => {
+                let .Some(v) = r.read_varint() else { return .None }
+                msg.muted = v != 0
+            },
+            (8, 0) => {
+                let .Some(v) = r.read_varint() else { return .None }
+                msg.source = (v & 0xffffffff).to_u32()
+            },
+            (11, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.sid = move v
+            },
+            (12, 0) => {
+                let .Some(v) = r.read_varint() else { return .None }
+                msg.stereo = v != 0
+            },
+            (13, 0) => {
+                let .Some(v) = r.read_varint() else { return .None }
+                msg.disable_red = v != 0
+            },
+            (15, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.stream = move v
+            },
+            _ => { if !r.skip_field(tag.1) { return .None } },
+        }
+    }
+    .Some(move msg)
+}
+
+@derive(std.Eq)
+pub struct LkTrackPublishedResponse {
+    pub cid: str = "",
+    pub track: Option<LkTrackInfo> = .None,
+}
+
+pub fn encode_track_published_response(msg: LkTrackPublishedResponse) -> Vec<u8> {
+    let w = ProtoWriter.new()
+    w.write_string_field(1, msg.cid)
+    if msg.track is .Some(item) { w.write_message_field(2, encode_track_info(item)) }
+    ProtoWriter.finish(move w)
+}
+
+priv fn decode_track_published_response(raw: [u8]) -> Option<LkTrackPublishedResponse> {
+    let r = ProtoReader.new(raw)
+    let msg = LkTrackPublishedResponse {}
+    while r.has_more() {
+        let .Some(tag) = r.read_tag() else { return .None }
+        match tag {
+            (1, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.cid = move v
+            },
+            (2, 2) => {
+                let .Some(v) = proto_frame(mut r) else { return .None }
+                let .Some(nested) = decode_track_info(v) else { return .None }
+                msg.track = .Some(move nested)
+            },
+            _ => { if !r.skip_field(tag.1) { return .None } },
+        }
+    }
+    .Some(move msg)
+}
+
+@derive(std.Eq)
+pub struct LkParticipantUpdate {
+    pub participants: Vec<LkParticipantInfo> = [],
+}
+
+pub fn encode_participant_update(msg: LkParticipantUpdate) -> Vec<u8> {
+    let w = ProtoWriter.new()
+    for item in msg.participants { w.write_message_field(1, encode_participant_info(item)) }
+    ProtoWriter.finish(move w)
+}
+
+priv fn decode_participant_update(raw: [u8]) -> Option<LkParticipantUpdate> {
+    let r = ProtoReader.new(raw)
+    let msg = LkParticipantUpdate {}
+    while r.has_more() {
+        let .Some(tag) = r.read_tag() else { return .None }
+        match tag {
+            (1, 2) => {
+                let .Some(v) = proto_frame(mut r) else { return .None }
+                let .Some(nested) = decode_participant_info(v) else { return .None }
+                msg.participants.push(move nested)
+            },
+            _ => { if !r.skip_field(tag.1) { return .None } },
+        }
+    }
+    .Some(move msg)
+}
+
+@derive(Copy, std.Eq)
+pub struct LkPing {
+    pub timestamp: i64 = 0,
+    pub rtt: i64 = 0,
+}
+
+priv fn encode_ping(msg: LkPing) -> Vec<u8> {
+    let w = ProtoWriter.new()
+    w.write_i64_field(1, msg.timestamp)
+    w.write_i64_field(2, msg.rtt)
+    ProtoWriter.finish(move w)
+}
+
+pub fn decode_ping(raw: [u8]) -> Option<LkPing> {
+    let r = ProtoReader.new(raw)
+    let msg = LkPing {}
+    while r.has_more() {
+        let .Some(tag) = r.read_tag() else { return .None }
+        match tag {
+            (1, 0) => {
+                let .Some(v) = r.read_varint() else { return .None }
+                msg.timestamp = proto_i64(v)
+            },
+            (2, 0) => {
+                let .Some(v) = r.read_varint() else { return .None }
+                msg.rtt = proto_i64(v)
+            },
+            _ => { if !r.skip_field(tag.1) { return .None } },
+        }
+    }
+    .Some(move msg)
+}
+
+@derive(Copy, std.Eq)
+pub struct LkPong {
+    pub last_ping_timestamp: i64 = 0,
+    pub timestamp: i64 = 0,
+}
+
+pub fn encode_pong(msg: LkPong) -> Vec<u8> {
+    let w = ProtoWriter.new()
+    w.write_i64_field(1, msg.last_ping_timestamp)
+    w.write_i64_field(2, msg.timestamp)
+    ProtoWriter.finish(move w)
+}
+
+priv fn decode_pong(raw: [u8]) -> Option<LkPong> {
+    let r = ProtoReader.new(raw)
+    let msg = LkPong {}
+    while r.has_more() {
+        let .Some(tag) = r.read_tag() else { return .None }
+        match tag {
+            (1, 0) => {
+                let .Some(v) = r.read_varint() else { return .None }
+                msg.last_ping_timestamp = proto_i64(v)
+            },
+            (2, 0) => {
+                let .Some(v) = r.read_varint() else { return .None }
+                msg.timestamp = proto_i64(v)
+            },
+            _ => { if !r.skip_field(tag.1) { return .None } },
+        }
+    }
+    .Some(move msg)
+}
+
+@derive(Copy, std.Eq)
+pub struct LkLeaveRequest {
+    pub can_reconnect: bool = false,
+    pub reason: u32 = 0,
+    // 0 disconnects, 1 resumes and 2 makes the client join again from scratch.
+    pub action: u32 = 0,
+}
+
+pub fn encode_leave_request(msg: LkLeaveRequest) -> Vec<u8> {
+    let w = ProtoWriter.new()
+    w.write_bool_field(1, msg.can_reconnect)
+    w.write_u32_field(2, msg.reason)
+    w.write_u32_field(3, msg.action)
+    ProtoWriter.finish(move w)
+}
+
+pub fn decode_leave_request(raw: [u8]) -> Option<LkLeaveRequest> {
+    let r = ProtoReader.new(raw)
+    let msg = LkLeaveRequest {}
+    while r.has_more() {
+        let .Some(tag) = r.read_tag() else { return .None }
+        match tag {
+            (1, 0) => {
+                let .Some(v) = r.read_varint() else { return .None }
+                msg.can_reconnect = v != 0
+            },
+            (2, 0) => {
+                let .Some(v) = r.read_varint() else { return .None }
+                msg.reason = (v & 0xffffffff).to_u32()
+            },
+            (3, 0) => {
+                let .Some(v) = r.read_varint() else { return .None }
+                msg.action = (v & 0xffffffff).to_u32()
+            },
+            _ => { if !r.skip_field(tag.1) { return .None } },
+        }
+    }
+    .Some(move msg)
+}
+
+@derive(std.Eq)
+pub struct LkUpdateMetadata {
+    pub metadata: str = "",
+    pub name: str = "",
+    pub attributes: Vec<(str, str)> = [],
+    pub request_id: u32 = 0,
+}
+
+priv fn encode_update_metadata(msg: LkUpdateMetadata) -> Vec<u8> {
+    let w = ProtoWriter.new()
+    w.write_string_field(1, msg.metadata)
+    w.write_string_field(2, msg.name)
+    for kv in msg.attributes { w.write_string_map_entry(3, kv.0, kv.1) }
+    w.write_u32_field(4, msg.request_id)
+    ProtoWriter.finish(move w)
+}
+
+pub fn decode_update_metadata(raw: [u8]) -> Option<LkUpdateMetadata> {
+    let r = ProtoReader.new(raw)
+    let msg = LkUpdateMetadata {}
+    while r.has_more() {
+        let .Some(tag) = r.read_tag() else { return .None }
+        match tag {
+            (1, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.metadata = move v
+            },
+            (2, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.name = move v
+            },
+            (3, 2) => {
+                let .Some(kv) = r.read_string_map_entry() else { return .None }
+                msg.attributes.push(move kv)
+            },
+            (4, 0) => {
+                let .Some(v) = r.read_varint() else { return .None }
+                msg.request_id = (v & 0xffffffff).to_u32()
+            },
+            _ => { if !r.skip_field(tag.1) { return .None } },
+        }
+    }
+    .Some(move msg)
+}
+
+pub const LK_REQUEST_OK: u32 = 0
+pub const LK_REQUEST_NOT_ALLOWED: u32 = 2
+pub const LK_REQUEST_LIMIT_EXCEEDED: u32 = 3
+
+// The answer to one signal request, matched by request_id.
+@derive(std.Eq)
+pub struct LkRequestResponse {
+    pub request_id: u32 = 0,
+    pub reason: u32 = 0,
+    pub message: str = "",
+}
+
+priv fn encode_request_response(msg: LkRequestResponse) -> Vec<u8> {
+    let w = ProtoWriter.new()
+    w.write_u32_field(1, msg.request_id)
+    w.write_u32_field(2, msg.reason)
+    w.write_string_field(3, msg.message)
+    ProtoWriter.finish(move w)
+}
+
+priv fn decode_request_response(raw: [u8]) -> Option<LkRequestResponse> {
+    let r = ProtoReader.new(raw)
+    let msg = LkRequestResponse {}
+    while r.has_more() {
+        let .Some(tag) = r.read_tag() else { return .None }
+        match tag {
+            (1, 0) => {
+                let .Some(v) = r.read_varint() else { return .None }
+                msg.request_id = (v & 0xffffffff).to_u32()
+            },
+            (2, 0) => {
+                let .Some(v) = r.read_varint() else { return .None }
+                msg.reason = (v & 0xffffffff).to_u32()
+            },
+            (3, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.message = move v
+            },
+            _ => { if !r.skip_field(tag.1) { return .None } },
+        }
+    }
+    .Some(move msg)
+}
+
+@derive(std.Eq)
+pub struct LkJoinResponse {
+    pub room: LkRoom = LkRoom {},
+    pub participant: LkParticipantInfo = LkParticipantInfo {},
+    pub other_participants: Vec<LkParticipantInfo> = [],
+    pub server_version: str = "",
+    pub ice_servers: Vec<LkIceServer> = [],
+    pub subscriber_primary: bool = false,
+    pub ping_timeout: i32 = 0,
+    pub ping_interval: i32 = 0,
+    pub server_info: Option<LkServerInfo> = .None,
+    pub enabled_publish_codecs: Vec<LkCodec> = [],
+    pub fast_publish: bool = false,
+}
+
+pub fn encode_join_response(msg: LkJoinResponse) -> Vec<u8> {
+    let w = ProtoWriter.new()
+    w.write_message_field(1, encode_room(msg.room))
+    w.write_message_field(2, encode_participant_info(msg.participant))
+    for item in msg.other_participants { w.write_message_field(3, encode_participant_info(item)) }
+    w.write_string_field(4, msg.server_version)
+    for item in msg.ice_servers { w.write_message_field(5, encode_ice_server(item)) }
+    w.write_bool_field(6, msg.subscriber_primary)
+    w.write_i32_field(10, msg.ping_timeout)
+    w.write_i32_field(11, msg.ping_interval)
+    if msg.server_info is .Some(item) { w.write_message_field(12, encode_server_info(item)) }
+    for item in msg.enabled_publish_codecs { w.write_message_field(14, encode_codec(item)) }
+    w.write_bool_field(15, msg.fast_publish)
+    ProtoWriter.finish(move w)
+}
+
+priv fn decode_join_response(raw: [u8]) -> Option<LkJoinResponse> {
+    let r = ProtoReader.new(raw)
+    let msg = LkJoinResponse {}
+    while r.has_more() {
+        let .Some(tag) = r.read_tag() else { return .None }
+        match tag {
+            (1, 2) => {
+                let .Some(v) = proto_frame(mut r) else { return .None }
+                let .Some(nested) = decode_room(v) else { return .None }
+                msg.room = move nested
+            },
+            (2, 2) => {
+                let .Some(v) = proto_frame(mut r) else { return .None }
+                let .Some(nested) = decode_participant_info(v) else { return .None }
+                msg.participant = move nested
+            },
+            (3, 2) => {
+                let .Some(v) = proto_frame(mut r) else { return .None }
+                let .Some(nested) = decode_participant_info(v) else { return .None }
+                msg.other_participants.push(move nested)
+            },
+            (4, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.server_version = move v
+            },
+            (5, 2) => {
+                let .Some(v) = proto_frame(mut r) else { return .None }
+                let .Some(nested) = decode_ice_server(v) else { return .None }
+                msg.ice_servers.push(move nested)
+            },
+            (6, 0) => {
+                let .Some(v) = r.read_varint() else { return .None }
+                msg.subscriber_primary = v != 0
+            },
+            (10, 0) => {
+                let .Some(v) = r.read_varint() else { return .None }
+                msg.ping_timeout = proto_i32(v)
+            },
+            (11, 0) => {
+                let .Some(v) = r.read_varint() else { return .None }
+                msg.ping_interval = proto_i32(v)
+            },
+            (12, 2) => {
+                let .Some(v) = proto_frame(mut r) else { return .None }
+                let .Some(nested) = decode_server_info(v) else { return .None }
+                msg.server_info = .Some(move nested)
+            },
+            (14, 2) => {
+                let .Some(v) = proto_frame(mut r) else { return .None }
+                let .Some(nested) = decode_codec(v) else { return .None }
+                msg.enabled_publish_codecs.push(move nested)
+            },
+            (15, 0) => {
+                let .Some(v) = r.read_varint() else { return .None }
+                msg.fast_publish = v != 0
+            },
+            _ => { if !r.skip_field(tag.1) { return .None } },
+        }
+    }
+    .Some(move msg)
+}
+
+@derive(std.Eq)
+pub struct LkCreateRoomReq {
+    pub name: str = "",
+    pub empty_timeout: u32 = 0,
+    pub max_participants: u32 = 0,
+    pub metadata: str = "",
+    pub departure_timeout: u32 = 0,
+}
+
+priv fn encode_create_room_req(msg: LkCreateRoomReq) -> Vec<u8> {
+    let w = ProtoWriter.new()
+    w.write_string_field(1, msg.name)
+    w.write_u32_field(2, msg.empty_timeout)
+    w.write_u32_field(3, msg.max_participants)
+    w.write_string_field(5, msg.metadata)
+    w.write_u32_field(10, msg.departure_timeout)
+    ProtoWriter.finish(move w)
+}
+
+pub fn decode_create_room_req(raw: [u8]) -> Option<LkCreateRoomReq> {
+    let r = ProtoReader.new(raw)
+    let msg = LkCreateRoomReq {}
+    while r.has_more() {
+        let .Some(tag) = r.read_tag() else { return .None }
+        match tag {
+            (1, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.name = move v
+            },
+            (2, 0) => {
+                let .Some(v) = r.read_varint() else { return .None }
+                msg.empty_timeout = (v & 0xffffffff).to_u32()
+            },
+            (3, 0) => {
+                let .Some(v) = r.read_varint() else { return .None }
+                msg.max_participants = (v & 0xffffffff).to_u32()
+            },
+            (5, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.metadata = move v
+            },
+            (10, 0) => {
+                let .Some(v) = r.read_varint() else { return .None }
+                msg.departure_timeout = (v & 0xffffffff).to_u32()
+            },
+            _ => { if !r.skip_field(tag.1) { return .None } },
+        }
+    }
+    .Some(move msg)
+}
+
+@derive(std.Eq)
+pub struct LkDeleteRoomReq {
+    pub room: str = "",
+}
+
+priv fn encode_delete_room_req(msg: LkDeleteRoomReq) -> Vec<u8> {
+    let w = ProtoWriter.new()
+    w.write_string_field(1, msg.room)
+    ProtoWriter.finish(move w)
+}
+
+pub fn decode_delete_room_req(raw: [u8]) -> Option<LkDeleteRoomReq> {
+    let r = ProtoReader.new(raw)
+    let msg = LkDeleteRoomReq {}
+    while r.has_more() {
+        let .Some(tag) = r.read_tag() else { return .None }
+        match tag {
+            (1, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.room = move v
+            },
+            _ => { if !r.skip_field(tag.1) { return .None } },
+        }
+    }
+    .Some(move msg)
+}
+
+@derive(std.Eq)
+pub struct LkListRoomsResp {
+    pub rooms: Vec<LkRoom> = [],
+}
+
+pub fn encode_list_rooms_resp(msg: LkListRoomsResp) -> Vec<u8> {
+    let w = ProtoWriter.new()
+    for item in msg.rooms { w.write_message_field(1, encode_room(item)) }
+    ProtoWriter.finish(move w)
+}
+
+priv fn decode_list_rooms_resp(raw: [u8]) -> Option<LkListRoomsResp> {
+    let r = ProtoReader.new(raw)
+    let msg = LkListRoomsResp {}
+    while r.has_more() {
+        let .Some(tag) = r.read_tag() else { return .None }
+        match tag {
+            (1, 2) => {
+                let .Some(v) = proto_frame(mut r) else { return .None }
+                let .Some(nested) = decode_room(v) else { return .None }
+                msg.rooms.push(move nested)
+            },
+            _ => { if !r.skip_field(tag.1) { return .None } },
+        }
+    }
+    .Some(move msg)
+}
+
+@derive(std.Eq)
+pub struct LkListParticipantsReq {
+    pub room: str = "",
+}
+
+priv fn encode_list_participants_req(msg: LkListParticipantsReq) -> Vec<u8> {
+    let w = ProtoWriter.new()
+    w.write_string_field(1, msg.room)
+    ProtoWriter.finish(move w)
+}
+
+pub fn decode_list_participants_req(raw: [u8]) -> Option<LkListParticipantsReq> {
+    let r = ProtoReader.new(raw)
+    let msg = LkListParticipantsReq {}
+    while r.has_more() {
+        let .Some(tag) = r.read_tag() else { return .None }
+        match tag {
+            (1, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.room = move v
+            },
+            _ => { if !r.skip_field(tag.1) { return .None } },
+        }
+    }
+    .Some(move msg)
+}
+
+@derive(std.Eq)
+pub struct LkRoomParticipantIdentity {
+    pub room: str = "",
+    pub identity: str = "",
+}
+
+priv fn encode_room_participant_identity(msg: LkRoomParticipantIdentity) -> Vec<u8> {
+    let w = ProtoWriter.new()
+    w.write_string_field(1, msg.room)
+    w.write_string_field(2, msg.identity)
+    ProtoWriter.finish(move w)
+}
+
+pub fn decode_room_participant_identity(raw: [u8]) -> Option<LkRoomParticipantIdentity> {
+    let r = ProtoReader.new(raw)
+    let msg = LkRoomParticipantIdentity {}
+    while r.has_more() {
+        let .Some(tag) = r.read_tag() else { return .None }
+        match tag {
+            (1, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.room = move v
+            },
+            (2, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.identity = move v
+            },
+            _ => { if !r.skip_field(tag.1) { return .None } },
+        }
+    }
+    .Some(move msg)
+}
+
+@derive(std.Eq)
+pub struct LkListParticipantsResp {
+    pub participants: Vec<LkParticipantInfo> = [],
+}
+
+pub fn encode_list_participants_resp(msg: LkListParticipantsResp) -> Vec<u8> {
+    let w = ProtoWriter.new()
+    for item in msg.participants { w.write_message_field(1, encode_participant_info(item)) }
+    ProtoWriter.finish(move w)
+}
+
+priv fn decode_list_participants_resp(raw: [u8]) -> Option<LkListParticipantsResp> {
+    let r = ProtoReader.new(raw)
+    let msg = LkListParticipantsResp {}
+    while r.has_more() {
+        let .Some(tag) = r.read_tag() else { return .None }
+        match tag {
+            (1, 2) => {
+                let .Some(v) = proto_frame(mut r) else { return .None }
+                let .Some(nested) = decode_participant_info(v) else { return .None }
+                msg.participants.push(move nested)
+            },
+            _ => { if !r.skip_field(tag.1) { return .None } },
+        }
+    }
+    .Some(move msg)
+}
+
+@derive(std.Eq)
+pub struct LkCreateDispatchReq {
+    pub agent_name: str = "",
+    pub room: str = "",
+    pub metadata: str = "",
+}
+
+priv fn encode_create_dispatch_req(msg: LkCreateDispatchReq) -> Vec<u8> {
+    let w = ProtoWriter.new()
+    w.write_string_field(1, msg.agent_name)
+    w.write_string_field(2, msg.room)
+    w.write_string_field(3, msg.metadata)
+    ProtoWriter.finish(move w)
+}
+
+pub fn decode_create_dispatch_req(raw: [u8]) -> Option<LkCreateDispatchReq> {
+    let r = ProtoReader.new(raw)
+    let msg = LkCreateDispatchReq {}
+    while r.has_more() {
+        let .Some(tag) = r.read_tag() else { return .None }
+        match tag {
+            (1, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.agent_name = move v
+            },
+            (2, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.room = move v
+            },
+            (3, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.metadata = move v
+            },
+            _ => { if !r.skip_field(tag.1) { return .None } },
+        }
+    }
+    .Some(move msg)
+}
+
+@derive(std.Eq)
+pub struct LkAgentDispatch {
+    pub id: str = "",
+    pub agent_name: str = "",
+    pub room: str = "",
+    pub metadata: str = "",
+}
+
+pub fn encode_agent_dispatch(msg: LkAgentDispatch) -> Vec<u8> {
+    let w = ProtoWriter.new()
+    w.write_string_field(1, msg.id)
+    w.write_string_field(2, msg.agent_name)
+    w.write_string_field(3, msg.room)
+    w.write_string_field(4, msg.metadata)
+    ProtoWriter.finish(move w)
+}
+
+priv fn decode_agent_dispatch(raw: [u8]) -> Option<LkAgentDispatch> {
+    let r = ProtoReader.new(raw)
+    let msg = LkAgentDispatch {}
+    while r.has_more() {
+        let .Some(tag) = r.read_tag() else { return .None }
+        match tag {
+            (1, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.id = move v
+            },
+            (2, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.agent_name = move v
+            },
+            (3, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.room = move v
+            },
+            (4, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.metadata = move v
+            },
+            _ => { if !r.skip_field(tag.1) { return .None } },
+        }
+    }
+    .Some(move msg)
+}
+
+@derive(std.Eq)
+pub struct LkListDispatchReq {
+    pub dispatch_id: str = "",
+    pub room: str = "",
+}
+
+priv fn encode_list_dispatch_req(msg: LkListDispatchReq) -> Vec<u8> {
+    let w = ProtoWriter.new()
+    w.write_string_field(1, msg.dispatch_id)
+    w.write_string_field(2, msg.room)
+    ProtoWriter.finish(move w)
+}
+
+pub fn decode_list_dispatch_req(raw: [u8]) -> Option<LkListDispatchReq> {
+    let r = ProtoReader.new(raw)
+    let msg = LkListDispatchReq {}
+    while r.has_more() {
+        let .Some(tag) = r.read_tag() else { return .None }
+        match tag {
+            (1, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.dispatch_id = move v
+            },
+            (2, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.room = move v
+            },
+            _ => { if !r.skip_field(tag.1) { return .None } },
+        }
+    }
+    .Some(move msg)
+}
+
+@derive(std.Eq)
+pub struct LkListDispatchResp {
+    pub agent_dispatches: Vec<LkAgentDispatch> = [],
+}
+
+pub fn encode_list_dispatch_resp(msg: LkListDispatchResp) -> Vec<u8> {
+    let w = ProtoWriter.new()
+    for item in msg.agent_dispatches { w.write_message_field(1, encode_agent_dispatch(item)) }
+    ProtoWriter.finish(move w)
+}
+
+priv fn decode_list_dispatch_resp(raw: [u8]) -> Option<LkListDispatchResp> {
+    let r = ProtoReader.new(raw)
+    let msg = LkListDispatchResp {}
+    while r.has_more() {
+        let .Some(tag) = r.read_tag() else { return .None }
+        match tag {
+            (1, 2) => {
+                let .Some(v) = proto_frame(mut r) else { return .None }
+                let .Some(nested) = decode_agent_dispatch(v) else { return .None }
+                msg.agent_dispatches.push(move nested)
+            },
+            _ => { if !r.skip_field(tag.1) { return .None } },
+        }
+    }
+    .Some(move msg)
+}
+
+@derive(std.Eq)
+pub struct LkDeleteDispatchReq {
+    pub dispatch_id: str = "",
+    pub room: str = "",
+}
+
+priv fn encode_delete_dispatch_req(msg: LkDeleteDispatchReq) -> Vec<u8> {
+    let w = ProtoWriter.new()
+    w.write_string_field(1, msg.dispatch_id)
+    w.write_string_field(2, msg.room)
+    ProtoWriter.finish(move w)
+}
+
+pub fn decode_delete_dispatch_req(raw: [u8]) -> Option<LkDeleteDispatchReq> {
+    let r = ProtoReader.new(raw)
+    let msg = LkDeleteDispatchReq {}
+    while r.has_more() {
+        let .Some(tag) = r.read_tag() else { return .None }
+        match tag {
+            (1, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.dispatch_id = move v
+            },
+            (2, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.room = move v
+            },
+            _ => { if !r.skip_field(tag.1) { return .None } },
+        }
+    }
+    .Some(move msg)
+}
+
+@derive(std.Eq)
+pub struct LkJob {
+    pub id: str = "",
+    pub job_type: u32 = 0,
+    pub room: Option<LkRoom> = .None,
+    pub metadata: str = "",
+    pub agent_name: str = "",
+    pub dispatch_id: str = "",
+}
+
+pub fn encode_job(msg: LkJob) -> Vec<u8> {
+    let w = ProtoWriter.new()
+    w.write_string_field(1, msg.id)
+    w.write_u32_field(2, msg.job_type)
+    if msg.room is .Some(item) { w.write_message_field(3, encode_room(item)) }
+    w.write_string_field(6, msg.metadata)
+    w.write_string_field(7, msg.agent_name)
+    w.write_string_field(9, msg.dispatch_id)
+    ProtoWriter.finish(move w)
+}
+
+priv fn decode_job(raw: [u8]) -> Option<LkJob> {
+    let r = ProtoReader.new(raw)
+    let msg = LkJob {}
+    while r.has_more() {
+        let .Some(tag) = r.read_tag() else { return .None }
+        match tag {
+            (1, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.id = move v
+            },
+            (2, 0) => {
+                let .Some(v) = r.read_varint() else { return .None }
+                msg.job_type = (v & 0xffffffff).to_u32()
+            },
+            (3, 2) => {
+                let .Some(v) = proto_frame(mut r) else { return .None }
+                let .Some(nested) = decode_room(v) else { return .None }
+                msg.room = .Some(move nested)
+            },
+            (6, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.metadata = move v
+            },
+            (7, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.agent_name = move v
+            },
+            (9, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.dispatch_id = move v
+            },
+            _ => { if !r.skip_field(tag.1) { return .None } },
+        }
+    }
+    .Some(move msg)
+}
+
+@derive(std.Eq)
+pub struct LkRegisterWorkerReq {
+    pub job_type: u32 = 0,
+    pub version: str = "",
+    pub ping_interval: u32 = 0,
+    pub agent_name: str = "",
+}
+
+priv fn encode_register_worker_req(msg: LkRegisterWorkerReq) -> Vec<u8> {
+    let w = ProtoWriter.new()
+    w.write_u32_field(1, msg.job_type)
+    w.write_string_field(3, msg.version)
+    w.write_u32_field(5, msg.ping_interval)
+    w.write_string_field(8, msg.agent_name)
+    ProtoWriter.finish(move w)
+}
+
+pub fn decode_register_worker_req(raw: [u8]) -> Option<LkRegisterWorkerReq> {
+    let r = ProtoReader.new(raw)
+    let msg = LkRegisterWorkerReq {}
+    while r.has_more() {
+        let .Some(tag) = r.read_tag() else { return .None }
+        match tag {
+            (1, 0) => {
+                let .Some(v) = r.read_varint() else { return .None }
+                msg.job_type = (v & 0xffffffff).to_u32()
+            },
+            (3, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.version = move v
+            },
+            (5, 0) => {
+                let .Some(v) = r.read_varint() else { return .None }
+                msg.ping_interval = (v & 0xffffffff).to_u32()
+            },
+            (8, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.agent_name = move v
+            },
+            _ => { if !r.skip_field(tag.1) { return .None } },
+        }
+    }
+    .Some(move msg)
+}
+
+@derive(std.Eq)
+pub struct LkRegisterWorkerResp {
+    pub worker_id: str = "",
+    pub server_info: Option<LkServerInfo> = .None,
+}
+
+pub fn encode_register_worker_resp(msg: LkRegisterWorkerResp) -> Vec<u8> {
+    let w = ProtoWriter.new()
+    w.write_string_field(1, msg.worker_id)
+    if msg.server_info is .Some(item) { w.write_message_field(3, encode_server_info(item)) }
+    ProtoWriter.finish(move w)
+}
+
+priv fn decode_register_worker_resp(raw: [u8]) -> Option<LkRegisterWorkerResp> {
+    let r = ProtoReader.new(raw)
+    let msg = LkRegisterWorkerResp {}
+    while r.has_more() {
+        let .Some(tag) = r.read_tag() else { return .None }
+        match tag {
+            (1, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.worker_id = move v
+            },
+            (3, 2) => {
+                let .Some(v) = proto_frame(mut r) else { return .None }
+                let .Some(nested) = decode_server_info(v) else { return .None }
+                msg.server_info = .Some(move nested)
+            },
+            _ => { if !r.skip_field(tag.1) { return .None } },
+        }
+    }
+    .Some(move msg)
+}
+
+@derive(std.Eq)
+pub struct LkAvailabilityReq {
+    pub job: LkJob = LkJob {},
+    pub resuming: bool = false,
+}
+
+pub fn encode_availability_req(msg: LkAvailabilityReq) -> Vec<u8> {
+    let w = ProtoWriter.new()
+    w.write_message_field(1, encode_job(msg.job))
+    w.write_bool_field(2, msg.resuming)
+    ProtoWriter.finish(move w)
+}
+
+priv fn decode_availability_req(raw: [u8]) -> Option<LkAvailabilityReq> {
+    let r = ProtoReader.new(raw)
+    let msg = LkAvailabilityReq {}
+    while r.has_more() {
+        let .Some(tag) = r.read_tag() else { return .None }
+        match tag {
+            (1, 2) => {
+                let .Some(v) = proto_frame(mut r) else { return .None }
+                let .Some(nested) = decode_job(v) else { return .None }
+                msg.job = move nested
+            },
+            (2, 0) => {
+                let .Some(v) = r.read_varint() else { return .None }
+                msg.resuming = v != 0
+            },
+            _ => { if !r.skip_field(tag.1) { return .None } },
+        }
+    }
+    .Some(move msg)
+}
+
+@derive(std.Eq)
+pub struct LkAvailabilityResp {
+    pub job_id: str = "",
+    pub available: bool = false,
+    pub participant_name: str = "",
+    pub participant_identity: str = "",
+    pub participant_metadata: str = "",
+}
+
+priv fn encode_availability_resp(msg: LkAvailabilityResp) -> Vec<u8> {
+    let w = ProtoWriter.new()
+    w.write_string_field(1, msg.job_id)
+    w.write_bool_field(2, msg.available)
+    w.write_string_field(4, msg.participant_name)
+    w.write_string_field(5, msg.participant_identity)
+    w.write_string_field(6, msg.participant_metadata)
+    ProtoWriter.finish(move w)
+}
+
+pub fn decode_availability_resp(raw: [u8]) -> Option<LkAvailabilityResp> {
+    let r = ProtoReader.new(raw)
+    let msg = LkAvailabilityResp {}
+    while r.has_more() {
+        let .Some(tag) = r.read_tag() else { return .None }
+        match tag {
+            (1, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.job_id = move v
+            },
+            (2, 0) => {
+                let .Some(v) = r.read_varint() else { return .None }
+                msg.available = v != 0
+            },
+            (4, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.participant_name = move v
+            },
+            (5, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.participant_identity = move v
+            },
+            (6, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.participant_metadata = move v
+            },
+            _ => { if !r.skip_field(tag.1) { return .None } },
+        }
+    }
+    .Some(move msg)
+}
+
+@derive(std.Eq)
+pub struct LkJobAssignment {
+    pub job: LkJob = LkJob {},
+    pub url: str = "",
+    pub token: str = "",
+}
+
+pub fn encode_job_assignment(msg: LkJobAssignment) -> Vec<u8> {
+    let w = ProtoWriter.new()
+    w.write_message_field(1, encode_job(msg.job))
+    w.write_string_field(2, msg.url)
+    w.write_string_field(3, msg.token)
+    ProtoWriter.finish(move w)
+}
+
+priv fn decode_job_assignment(raw: [u8]) -> Option<LkJobAssignment> {
+    let r = ProtoReader.new(raw)
+    let msg = LkJobAssignment {}
+    while r.has_more() {
+        let .Some(tag) = r.read_tag() else { return .None }
+        match tag {
+            (1, 2) => {
+                let .Some(v) = proto_frame(mut r) else { return .None }
+                let .Some(nested) = decode_job(v) else { return .None }
+                msg.job = move nested
+            },
+            (2, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.url = move v
+            },
+            (3, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.token = move v
+            },
+            _ => { if !r.skip_field(tag.1) { return .None } },
+        }
+    }
+    .Some(move msg)
+}
+
+@derive(Copy, std.Eq)
+pub struct LkWorkerPing {
+    pub timestamp: i64 = 0,
+}
+
+priv fn encode_worker_ping(msg: LkWorkerPing) -> Vec<u8> {
+    let w = ProtoWriter.new()
+    w.write_i64_field(1, msg.timestamp)
+    ProtoWriter.finish(move w)
+}
+
+pub fn decode_worker_ping(raw: [u8]) -> Option<LkWorkerPing> {
+    let r = ProtoReader.new(raw)
+    let msg = LkWorkerPing {}
+    while r.has_more() {
+        let .Some(tag) = r.read_tag() else { return .None }
+        match tag {
+            (1, 0) => {
+                let .Some(v) = r.read_varint() else { return .None }
+                msg.timestamp = proto_i64(v)
+            },
+            _ => { if !r.skip_field(tag.1) { return .None } },
+        }
+    }
+    .Some(move msg)
+}
+
+@derive(Copy, std.Eq)
+pub struct LkWorkerPong {
+    pub last_timestamp: i64 = 0,
+    pub timestamp: i64 = 0,
+}
+
+pub fn encode_worker_pong(msg: LkWorkerPong) -> Vec<u8> {
+    let w = ProtoWriter.new()
+    w.write_i64_field(1, msg.last_timestamp)
+    w.write_i64_field(2, msg.timestamp)
+    ProtoWriter.finish(move w)
+}
+
+priv fn decode_worker_pong(raw: [u8]) -> Option<LkWorkerPong> {
+    let r = ProtoReader.new(raw)
+    let msg = LkWorkerPong {}
+    while r.has_more() {
+        let .Some(tag) = r.read_tag() else { return .None }
+        match tag {
+            (1, 0) => {
+                let .Some(v) = r.read_varint() else { return .None }
+                msg.last_timestamp = proto_i64(v)
+            },
+            (2, 0) => {
+                let .Some(v) = r.read_varint() else { return .None }
+                msg.timestamp = proto_i64(v)
+            },
+            _ => { if !r.skip_field(tag.1) { return .None } },
+        }
+    }
+    .Some(move msg)
+}
+
+@derive(std.Eq)
+pub struct LkJobTermination {
+    pub job_id: str = "",
+}
+
+pub fn encode_job_termination(msg: LkJobTermination) -> Vec<u8> {
+    let w = ProtoWriter.new()
+    w.write_string_field(1, msg.job_id)
+    ProtoWriter.finish(move w)
+}
+
+priv fn decode_job_termination(raw: [u8]) -> Option<LkJobTermination> {
+    let r = ProtoReader.new(raw)
+    let msg = LkJobTermination {}
+    while r.has_more() {
+        let .Some(tag) = r.read_tag() else { return .None }
+        match tag {
+            (1, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.job_id = move v
+            },
+            _ => { if !r.skip_field(tag.1) { return .None } },
+        }
+    }
+    .Some(move msg)
+}
+
+@derive(std.Eq)
+pub enum LkSignalRequest {
+    Offer(LkSessionDescription),
+    Answer(LkSessionDescription),
+    Trickle(LkTrickleRequest),
+    AddTrack(LkAddTrackRequest),
+    Leave(LkLeaveRequest),
+    Ping(i64),
+    UpdateMetadata(LkUpdateMetadata),
+    PingReq(LkPing),
+    Unknown,
+}
+
+priv fn encode_signal_request(msg: LkSignalRequest) -> Vec<u8> {
+    let w = ProtoWriter.new()
+    match msg {
+        .Offer(item) => { w.write_message_field(1, encode_session_description(item)) },
+        .Answer(item) => { w.write_message_field(2, encode_session_description(item)) },
+        .Trickle(item) => { w.write_message_field(3, encode_trickle_request(item)) },
+        .AddTrack(item) => { w.write_message_field(4, encode_add_track_request(item)) },
+        .Leave(item) => { w.write_message_field(8, encode_leave_request(item)) },
+        .Ping(item) => {
+            w.write_tag(14, 0)
+            w.write_varint(proto_signed(item))
+        },
+        .UpdateMetadata(item) => { w.write_message_field(15, encode_update_metadata(item)) },
+        .PingReq(item) => { w.write_message_field(16, encode_ping(item)) },
+        .Unknown => {},
+    }
+    ProtoWriter.finish(move w)
+}
+
+pub fn decode_signal_request(raw: [u8]) -> Option<LkSignalRequest> {
+    let r = ProtoReader.new(raw)
+    let result: Option<LkSignalRequest> = .Some(.Unknown)
+    while r.has_more() {
+        let .Some(tag) = r.read_tag() else { return .None }
+        match tag {
+            (1, 2) => {
+                let .Some(v) = proto_frame(mut r) else { return .None }
+                let .Some(nested) = decode_session_description(v) else { return .None }
+                result = .Some(.Offer(move nested))
+            },
+            (2, 2) => {
+                let .Some(v) = proto_frame(mut r) else { return .None }
+                let .Some(nested) = decode_session_description(v) else { return .None }
+                result = .Some(.Answer(move nested))
+            },
+            (3, 2) => {
+                let .Some(v) = proto_frame(mut r) else { return .None }
+                let .Some(nested) = decode_trickle_request(v) else { return .None }
+                result = .Some(.Trickle(move nested))
+            },
+            (4, 2) => {
+                let .Some(v) = proto_frame(mut r) else { return .None }
+                let .Some(nested) = decode_add_track_request(v) else { return .None }
+                result = .Some(.AddTrack(move nested))
+            },
+            (8, 2) => {
+                let .Some(v) = proto_frame(mut r) else { return .None }
+                let .Some(nested) = decode_leave_request(v) else { return .None }
+                result = .Some(.Leave(move nested))
+            },
+            (14, 0) => {
+                let .Some(v) = r.read_varint() else { return .None }
+                result = .Some(.Ping(proto_i64(v)))
+            },
+            (15, 2) => {
+                let .Some(v) = proto_frame(mut r) else { return .None }
+                let .Some(nested) = decode_update_metadata(v) else { return .None }
+                result = .Some(.UpdateMetadata(move nested))
+            },
+            (16, 2) => {
+                let .Some(v) = proto_frame(mut r) else { return .None }
+                let .Some(nested) = decode_ping(v) else { return .None }
+                result = .Some(.PingReq(move nested))
+            },
+            _ => {
+                if !r.skip_field(tag.1) { return .None }
+                // Other v1.49 oneof members supersede earlier values. Extensions do not.
+                if tag.1 == 2 && ((tag.0 >= 5 && tag.0 <= 7) || (tag.0 >= 10 && tag.0 <= 13) || (tag.0 >= 17 && tag.0 <= 23)) {
+                    result = .Some(.Unknown)
+                }
+            },
+        }
+    }
+    result
+}
+
+@derive(std.Eq)
+pub enum LkSignalResponse {
+    Join(LkJoinResponse),
+    Answer(LkSessionDescription),
+    Offer(LkSessionDescription),
+    Trickle(LkTrickleRequest),
+    Update(LkParticipantUpdate),
+    TrackPublished(LkTrackPublishedResponse),
+    Leave(LkLeaveRequest),
+    Pong(i64),
+    PongResp(LkPong),
+    RequestResponse(LkRequestResponse),
+    // To the publisher: the track with this sid has its first subscriber.
+    TrackSubscribed(str),
+}
+
+pub fn encode_signal_response(msg: LkSignalResponse) -> Vec<u8> {
+    let w = ProtoWriter.new()
+    match msg {
+        .Join(item) => { w.write_message_field(1, encode_join_response(item)) },
+        .Answer(item) => { w.write_message_field(2, encode_session_description(item)) },
+        .Offer(item) => { w.write_message_field(3, encode_session_description(item)) },
+        .Trickle(item) => { w.write_message_field(4, encode_trickle_request(item)) },
+        .Update(item) => { w.write_message_field(5, encode_participant_update(item)) },
+        .TrackPublished(item) => { w.write_message_field(6, encode_track_published_response(item)) },
+        .Leave(item) => { w.write_message_field(8, encode_leave_request(item)) },
+        .Pong(item) => {
+            w.write_tag(18, 0)
+            w.write_varint(proto_signed(item))
+        },
+        .PongResp(item) => { w.write_message_field(20, encode_pong(item)) },
+        .RequestResponse(item) => { w.write_message_field(22, encode_request_response(item)) },
+        .TrackSubscribed(track_sid) => {
+            let nested = ProtoWriter.new()
+            nested.write_string_field(1, track_sid)
+            w.write_message_field(23, ProtoWriter.finish(move nested))
+        },
+    }
+    ProtoWriter.finish(move w)
+}
+
+priv fn decode_track_subscribed(raw: [u8]) -> Option<str> {
+    let r = ProtoReader.new(raw)
+    let track_sid = ""
+    while r.has_more() {
+        let .Some(tag) = r.read_tag() else { return .None }
+        if tag == (1, 2) {
+            let .Some(v) = r.read_string() else { return .None }
+            track_sid = move v
+        } else if !r.skip_field(tag.1) { return .None }
+    }
+    .Some(move track_sid)
+}
+
+priv fn decode_signal_response(raw: [u8]) -> Option<LkSignalResponse> {
+    let r = ProtoReader.new(raw)
+    let result: Option<LkSignalResponse> = .None
+    while r.has_more() {
+        let .Some(tag) = r.read_tag() else { return .None }
+        match tag {
+            (1, 2) => {
+                let .Some(v) = proto_frame(mut r) else { return .None }
+                let .Some(nested) = decode_join_response(v) else { return .None }
+                result = .Some(.Join(move nested))
+            },
+            (2, 2) => {
+                let .Some(v) = proto_frame(mut r) else { return .None }
+                let .Some(nested) = decode_session_description(v) else { return .None }
+                result = .Some(.Answer(move nested))
+            },
+            (3, 2) => {
+                let .Some(v) = proto_frame(mut r) else { return .None }
+                let .Some(nested) = decode_session_description(v) else { return .None }
+                result = .Some(.Offer(move nested))
+            },
+            (4, 2) => {
+                let .Some(v) = proto_frame(mut r) else { return .None }
+                let .Some(nested) = decode_trickle_request(v) else { return .None }
+                result = .Some(.Trickle(move nested))
+            },
+            (5, 2) => {
+                let .Some(v) = proto_frame(mut r) else { return .None }
+                let .Some(nested) = decode_participant_update(v) else { return .None }
+                result = .Some(.Update(move nested))
+            },
+            (6, 2) => {
+                let .Some(v) = proto_frame(mut r) else { return .None }
+                let .Some(nested) = decode_track_published_response(v) else { return .None }
+                result = .Some(.TrackPublished(move nested))
+            },
+            (8, 2) => {
+                let .Some(v) = proto_frame(mut r) else { return .None }
+                let .Some(nested) = decode_leave_request(v) else { return .None }
+                result = .Some(.Leave(move nested))
+            },
+            (18, 0) => {
+                let .Some(v) = r.read_varint() else { return .None }
+                result = .Some(.Pong(proto_i64(v)))
+            },
+            (20, 2) => {
+                let .Some(v) = proto_frame(mut r) else { return .None }
+                let .Some(nested) = decode_pong(v) else { return .None }
+                result = .Some(.PongResp(move nested))
+            },
+            (22, 2) => {
+                let .Some(v) = proto_frame(mut r) else { return .None }
+                let .Some(nested) = decode_request_response(v) else { return .None }
+                result = .Some(.RequestResponse(move nested))
+            },
+            (23, 2) => {
+                let .Some(v) = proto_frame(mut r) else { return .None }
+                let .Some(nested) = decode_track_subscribed(v) else { return .None }
+                result = .Some(.TrackSubscribed(move nested))
+            },
+            _ => {
+                if !r.skip_field(tag.1) { return .None }
+                // Other v1.49 oneof members supersede earlier values. Extensions do not.
+                if tag.1 == 2 && ((tag.0 >= 9 && tag.0 <= 17) || tag.0 == 19 || (tag.0 >= 21 && tag.0 <= 31)) {
+                    result = .None
+                }
+            },
+        }
+    }
+    result
+}
+
+@derive(Copy, std.Eq)
+pub struct LkUpdateWorkerStatus {
+    pub status: u32 = 0,
+    pub job_count: u32 = 0,
+}
+
+priv fn encode_update_worker_status(msg: LkUpdateWorkerStatus) -> Vec<u8> {
+    let w = ProtoWriter.new()
+    w.write_u32_field(1, msg.status)
+    w.write_u32_field(4, msg.job_count)
+    ProtoWriter.finish(move w)
+}
+
+priv fn decode_update_worker_status(raw: [u8]) -> Option<LkUpdateWorkerStatus> {
+    let r = ProtoReader.new(raw)
+    let msg = LkUpdateWorkerStatus {}
+    while r.has_more() {
+        let .Some(tag) = r.read_tag() else { return .None }
+        match tag {
+            (1, 0) => {
+                let .Some(v) = r.read_varint() else { return .None }
+                msg.status = (v & 0xffffffff).to_u32()
+            },
+            (4, 0) => {
+                let .Some(v) = r.read_varint() else { return .None }
+                msg.job_count = (v & 0xffffffff).to_u32()
+            },
+            _ => { if !r.skip_field(tag.1) { return .None } },
+        }
+    }
+    .Some(move msg)
+}
+
+@derive(std.Eq)
+pub struct LkUpdateJobStatus {
+    pub job_id: str = "",
+    pub status: u32 = 0,
+    pub error: str = "",
+}
+
+priv fn encode_update_job_status(msg: LkUpdateJobStatus) -> Vec<u8> {
+    let w = ProtoWriter.new()
+    w.write_string_field(1, msg.job_id)
+    w.write_u32_field(2, msg.status)
+    w.write_string_field(3, msg.error)
+    ProtoWriter.finish(move w)
+}
+
+priv fn decode_update_job_status(raw: [u8]) -> Option<LkUpdateJobStatus> {
+    let r = ProtoReader.new(raw)
+    let msg = LkUpdateJobStatus {}
+    while r.has_more() {
+        let .Some(tag) = r.read_tag() else { return .None }
+        match tag {
+            (1, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.job_id = move v
+            },
+            (2, 0) => {
+                let .Some(v) = r.read_varint() else { return .None }
+                msg.status = (v & 0xffffffff).to_u32()
+            },
+            (3, 2) => {
+                let .Some(v) = r.read_string() else { return .None }
+                msg.error = move v
+            },
+            _ => { if !r.skip_field(tag.1) { return .None } },
+        }
+    }
+    .Some(move msg)
+}
+
+@derive(std.Eq)
+pub enum LkWorkerMessage {
+    Register(LkRegisterWorkerReq),
+    Availability(LkAvailabilityResp),
+    UpdateWorker(LkUpdateWorkerStatus),
+    UpdateJob(LkUpdateJobStatus),
+    Ping(LkWorkerPing),
+    Unknown,
+}
+
+priv fn encode_worker_message(msg: LkWorkerMessage) -> Vec<u8> {
+    let w = ProtoWriter.new()
+    match msg {
+        .Register(item) => { w.write_message_field(1, encode_register_worker_req(item)) },
+        .Availability(item) => { w.write_message_field(2, encode_availability_resp(item)) },
+        .UpdateWorker(item) => { w.write_message_field(3, encode_update_worker_status(item)) },
+        .UpdateJob(item) => { w.write_message_field(4, encode_update_job_status(item)) },
+        .Ping(item) => { w.write_message_field(5, encode_worker_ping(item)) },
+        .Unknown => {},
+    }
+    ProtoWriter.finish(move w)
+}
+
+pub fn decode_worker_message(raw: [u8]) -> Option<LkWorkerMessage> {
+    let r = ProtoReader.new(raw)
+    let result: Option<LkWorkerMessage> = .Some(.Unknown)
+    while r.has_more() {
+        let .Some(tag) = r.read_tag() else { return .None }
+        match tag {
+            (1, 2) => {
+                let .Some(v) = proto_frame(mut r) else { return .None }
+                let .Some(nested) = decode_register_worker_req(v) else { return .None }
+                result = .Some(.Register(move nested))
+            },
+            (2, 2) => {
+                let .Some(v) = proto_frame(mut r) else { return .None }
+                let .Some(nested) = decode_availability_resp(v) else { return .None }
+                result = .Some(.Availability(move nested))
+            },
+            (3, 2) => {
+                let .Some(v) = proto_frame(mut r) else { return .None }
+                let .Some(nested) = decode_update_worker_status(v) else { return .None }
+                result = .Some(.UpdateWorker(move nested))
+            },
+            (4, 2) => {
+                let .Some(v) = proto_frame(mut r) else { return .None }
+                let .Some(nested) = decode_update_job_status(v) else { return .None }
+                result = .Some(.UpdateJob(move nested))
+            },
+            (5, 2) => {
+                let .Some(v) = proto_frame(mut r) else { return .None }
+                let .Some(nested) = decode_worker_ping(v) else { return .None }
+                result = .Some(.Ping(move nested))
+            },
+            _ => {
+                if !r.skip_field(tag.1) { return .None }
+                // Other v1.49 oneof members supersede earlier values. Extensions do not.
+                if tag.1 == 2 && (tag.0 == 6 || tag.0 == 7) {
+                    result = .Some(.Unknown)
+                }
+            },
+        }
+    }
+    result
+}
+
+@derive(std.Eq)
+pub enum LkServerMessage {
+    Register(LkRegisterWorkerResp),
+    Availability(LkAvailabilityReq),
+    Assignment(LkJobAssignment),
+    Pong(LkWorkerPong),
+    Termination(LkJobTermination),
+}
+
+pub fn encode_server_message(msg: LkServerMessage) -> Vec<u8> {
+    let w = ProtoWriter.new()
+    match msg {
+        .Register(item) => { w.write_message_field(1, encode_register_worker_resp(item)) },
+        .Availability(item) => { w.write_message_field(2, encode_availability_req(item)) },
+        .Assignment(item) => { w.write_message_field(3, encode_job_assignment(item)) },
+        .Pong(item) => { w.write_message_field(4, encode_worker_pong(item)) },
+        .Termination(item) => { w.write_message_field(5, encode_job_termination(item)) },
+    }
+    ProtoWriter.finish(move w)
+}
+
+priv fn decode_server_message(raw: [u8]) -> Option<LkServerMessage> {
+    let r = ProtoReader.new(raw)
+    let result: Option<LkServerMessage> = .None
+    while r.has_more() {
+        let .Some(tag) = r.read_tag() else { return .None }
+        match tag {
+            (1, 2) => {
+                let .Some(v) = proto_frame(mut r) else { return .None }
+                let .Some(nested) = decode_register_worker_resp(v) else { return .None }
+                result = .Some(.Register(move nested))
+            },
+            (2, 2) => {
+                let .Some(v) = proto_frame(mut r) else { return .None }
+                let .Some(nested) = decode_availability_req(v) else { return .None }
+                result = .Some(.Availability(move nested))
+            },
+            (3, 2) => {
+                let .Some(v) = proto_frame(mut r) else { return .None }
+                let .Some(nested) = decode_job_assignment(v) else { return .None }
+                result = .Some(.Assignment(move nested))
+            },
+            (4, 2) => {
+                let .Some(v) = proto_frame(mut r) else { return .None }
+                let .Some(nested) = decode_worker_pong(v) else { return .None }
+                result = .Some(.Pong(move nested))
+            },
+            (5, 2) => {
+                let .Some(v) = proto_frame(mut r) else { return .None }
+                let .Some(nested) = decode_job_termination(v) else { return .None }
+                result = .Some(.Termination(move nested))
+            },
+            _ => { if !r.skip_field(tag.1) { return .None } },
+        }
+    }
+    result
+}

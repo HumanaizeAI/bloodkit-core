@@ -1,0 +1,354 @@
+namespace bloodkit_runtime
+
+priv fn customer(id: str) -> TenantConfig {
+    TenantConfig {
+        tenant_id: id.clone(), api_key: "key-$id", api_secret: "test-only-$id",
+        agent_name: "guide", max_rooms: 2,
+    }
+}
+
+priv fn customers() -> TenantRegistry {
+    let tenants = TenantRegistry.new()
+    assert tenants.register(customer("a"))
+    assert tenants.register(customer("b"))
+    tenants
+}
+
+test "room slot gauges count independent quotas and expose only aggregate samples" {
+    let rooms = RoomStore.new(customers())
+    assert render_room_slots_prometheus(rooms).contains("bloodkit_room_slots_used 0\n")
+    let limits = default_room_limits()
+    assert rooms.create_room("a", "private-room", limits, 1)
+    assert rooms.create_room("a", "second", limits, 1)
+    assert !rooms.create_room("a", "third", limits, 1)
+    assert rooms.create_room("b", "private-room", limits, 1)
+    let text = render_room_slots_prometheus(rooms)
+    assert text.contains("# TYPE bloodkit_room_slots_used gauge\nbloodkit_room_slots_used 3\n")
+    assert text.contains("# TYPE bloodkit_room_slots_capacity gauge\nbloodkit_room_slots_capacity 4\n")
+    assert !text.contains("private-room")
+    assert !text.contains("key-a")
+    assert !text.contains("{")
+    assert rooms.delete_room("a", "second")
+    assert render_room_slots_prometheus(rooms).contains("bloodkit_room_slots_used 2\n")
+}
+
+priv fn visitor(id: str, identity: str, room: str) -> AuthClaims {
+    AuthClaims {
+        tenant_id: id.clone(), api_key: "key-$id", identity: identity.clone(),
+        name: "Visitor", exp: 200, nbf: 100, voice_attr: .Some("on"),
+        grant: VideoGrant {
+            room_join: true, room_create: false, room_list: false, room_admin: false,
+            room: room.clone(), can_publish: true, can_subscribe: true,
+            can_publish_data: true, can_update_own_metadata: false,
+        },
+    }
+}
+
+test "session RFC 4648 URL alphabet, no padding and canonical trailing bits" {
+    assert base64url_encode(b"") == ""
+    assert base64url_encode(b"f") == "Zg"
+    assert base64url_encode(b"fo") == "Zm8"
+    assert base64url_encode(b"foobar") == "Zm9vYmFy"
+    let bytes: [u8; 2] = [251, 255]
+    assert base64url_encode(bytes) == "-_8"
+    let .Some(decoded) = base64url_decode("-_8") else { assert false; return }
+    assert decoded.len() == 2 && decoded[0] == 251 && decoded[1] == 255
+    assert base64url_decode("+/8").is_none()
+    assert base64url_decode("-_9").is_none()
+    assert base64url_decode("Zg==").is_none()
+    assert base64url_decode("A").is_none()
+}
+
+test "session HS256 roundtrip, exact validity boundaries and tenant key binding" {
+    provide { NativeCrypto } {
+        let tenants = customers()
+        let claims = visitor("a", "guest", "one")
+        claims.name = "A \"guest\""
+        claims.grant.room_create = true
+        claims.grant.room_list = true
+        claims.grant.room_admin = true
+        claims.grant.can_publish = false
+        claims.grant.can_subscribe = false
+        claims.grant.can_publish_data = false
+        let .Some(token) = sign_hs256_jwt(customer("a"), claims) else { assert false; return }
+        let .Some(auth) = verify_hs256_jwt(tenants, token, 100) else { assert false; return }
+        assert auth.name == claims.name && auth.identity == "guest" && auth.tenant_id == "a"
+        assert auth.api_key == "key-a" && auth.nbf == 100 && auth.exp == 200
+        assert auth.grant.room_create && auth.grant.room_list && auth.grant.room_admin
+        assert !auth.grant.can_publish && !auth.grant.can_subscribe && !auth.grant.can_publish_data
+        assert !auth.grant.can_update_own_metadata && auth.voice_attr == .Some("on")
+        assert authorize_room_join(auth, "one") && !authorize_room_join(auth, "two")
+        assert verify_hs256_jwt(tenants, token, 99).is_none()
+        assert verify_hs256_jwt(tenants, token, 199).is_some()
+        assert verify_hs256_jwt(tenants, token, 200).is_none()
+        assert sign_hs256_jwt(customer("b"), claims).is_none()
+        let only_b = TenantRegistry.new()
+        assert only_b.register(customer("b"))
+        assert verify_hs256_jwt(only_b, token, 150).is_none()
+        let .Some(forged) = sign_segments("test-only-b", r#"{"alg":"HS256"}"#,
+            r#"{"iss":"key-a","exp":200,"video":{}}"#) else { assert false; return }
+        assert verify_hs256_jwt(tenants, forged, 150).is_none()
+    }
+}
+
+test "session independent HS256 fixture and signed malformed claims" {
+    provide { NativeCrypto } {
+        let tenants = customers()
+        // Generated independently with Python hmac.digest and urlsafe_b64encode.
+        let token = "eyJhbGciOiJIUzI1NiJ9.eyJpc3MiOiJrZXktYSIsInN1YiI6InZpc2l0b3IiLCJleHAiOjIwMCwidmlkZW8iOnsicm9vbSI6Im9uZSIsInJvb21Kb2luIjp0cnVlLCJjYW5QdWJsaXNoRGF0YSI6dHJ1ZSwiY2FuVXBkYXRlT3duTWV0YWRhdGEiOmZhbHNlfSwiYXR0cmlidXRlcyI6eyJ2b2ljZSI6Im9mZiJ9fQ.QwtIYZocx-_M-ZEShinB38EsNZbP_c8Tat-Woj5G1qw"
+        let .Some(auth) = verify_hs256_jwt(tenants, token, 150) else { assert false; return }
+        assert auth.identity == "visitor" && auth.voice_attr == .Some("off")
+        assert auth.grant.room_join && auth.grant.room == "one" && auth.grant.can_publish_data
+        assert !auth.grant.can_update_own_metadata
+        assert verify_hs256_jwt(tenants, token.replace("QwtI", "AwtI"), 150).is_none()
+        let .Some(wrong_alg) = sign_segments("test-only-a", r#"{"alg":"none"}"#,
+            r#"{"iss":"key-a","exp":200,"video":{}}"#) else { assert false; return }
+        assert verify_hs256_jwt(tenants, wrong_alg, 150).is_none()
+        let invalid = [r#"{"exp":200,"video":{}}"#, r#"{"iss":"key-a","video":{}}"#,
+            r#"{"iss":"key-a","exp":200,"video":{},"attributes":{"voice":"bad"}}"#, "{"]
+        for payload in invalid {
+            let .Some(bad) = sign_segments("test-only-a", r#"{"alg":"HS256"}"#, payload) else { assert false; return }
+            assert verify_hs256_jwt(tenants, bad, 150).is_none()
+        }
+    }
+}
+
+test "session starter voice attribute and optional payload fields" {
+    provide { NativeCrypto } {
+        let tenants = customers()
+        let header = r#"{"alg":"HS256"}"#
+        let body = r#"{"iss":"key-a","exp":200,"video":{},"attributes":{"humanaize.voice":"off"}}"#
+        let .Some(token) = sign_segments("test-only-a", header, body) else { assert false; return }
+        let .Some(auth) = verify_hs256_jwt(tenants, token, 100) else { assert false; return }
+        assert auth.voice_attr == .Some("off")
+        assert !authorize_room_join(auth, "one")
+        let minimal = r#"{"iss":"key-a","exp":200,"video":{"roomList":true}}"#
+        let .Some(service) = sign_segments("test-only-a", header, minimal) else { assert false; return }
+        let .Some(admin) = verify_hs256_jwt(tenants, service, 100) else { assert false; return }
+        assert admin.voice_attr.is_none() && admin.grant.room_list
+        assert admin.identity.is_empty() && !authorize_room_join(admin, "one")
+    }
+}
+
+test "session rooms scope membership, listing, capacity and deletion to each customer" {
+    let rooms = RoomStore.new(customers())
+    let limits = default_room_limits()
+    assert !rooms.create_room("unknown", "one", limits, 0)
+    assert rooms.create_room("b", "one", limits, 0)
+    assert rooms.list_rooms("a").is_empty()
+    assert rooms.get_room("a", "one").is_none()
+    assert !rooms.delete_room("a", "one")
+    let a = visitor("a", "guest", "one")
+    assert !rooms.join_participant(a, "one", .Visitor, .Opus, 1)
+    assert rooms.create_room("a", "one", limits, 0)
+    assert !rooms.create_room("a", "one", limits, 0)
+    assert rooms.create_room("a", "two", limits, 0)
+    assert !rooms.create_room("a", "three", limits, 0)
+    assert rooms.list_rooms("a").len() == 2 && rooms.list_rooms("b").len() == 1
+    assert !rooms.join_participant(a, "two", .Visitor, .Opus, 1)
+    let denied = a.clone()
+    denied.grant.room_join = false
+    assert !rooms.join_participant(denied, "one", .Visitor, .Opus, 1)
+    let wrong_key = a.clone()
+    wrong_key.tenant_id = "b"
+    assert !rooms.join_participant(wrong_key, "one", .Visitor, .Opus, 1)
+    assert rooms.join_participant(a, "one", .Visitor, .Opus, 1)
+    assert !rooms.join_participant(a, "one", .Visitor, .Opus, 2)
+    assert !rooms.update_participant_metadata(a, "one", "spoof")
+    let agent = visitor("a", "guide", "one")
+    agent.grant.can_update_own_metadata = true
+    assert rooms.join_participant(agent, "one", .Agent, .Red, 2)
+    assert rooms.update_participant_metadata(agent, "one", "ready")
+    assert !rooms.join_participant(visitor("a", "third", "one"), "one", .Service, .Opus, 3)
+    let .Some(room) = rooms.get_room("a", "one") else { assert false; return }
+    let .Some(member) = room.participants.get_view("guide") else { assert false; return }
+    assert member.role == .Agent && member.codec == .Red && member.metadata == "ready"
+    assert !rooms.leave_participant("b", "one", "guest", 3)
+    assert rooms.join_participant(visitor("b", "guest", "one"), "one", .Visitor, .Opus, 4)
+    assert rooms.delete_room("a", "one")
+    assert rooms.get_room("a", "one").is_none()
+    let .Some(other) = rooms.get_room("b", "one") else { assert false; return }
+    assert other.participants.contains("guest")
+}
+
+test "session empty and departure deadlines reset on rejoin and start at the last leave" {
+    let rooms = RoomStore.new(customers())
+    let limits = default_room_limits()
+    assert rooms.create_room("a", "empty", limits, 500)
+    assert rooms.create_room("a", "busy", limits, 500)
+    let user = visitor("a", "user", "busy")
+    assert rooms.join_participant(user, "busy", .Visitor, .Opus, 1000)
+    assert rooms.join_participant(visitor("a", "agent", "busy"), "busy", .Agent, .Opus, 1000)
+    assert rooms.leave_participant("a", "busy", "agent", 2000)
+    let _ = rooms.tick_timeouts(60499)
+    assert rooms.get_room("a", "empty").is_some()
+    let _ = rooms.tick_timeouts(60500)
+    assert rooms.get_room("a", "empty").is_none()
+    assert rooms.leave_participant("a", "busy", "user", 61000)
+    assert rooms.join_participant(user, "busy", .Visitor, .Opus, 80999)
+    let _ = rooms.tick_timeouts(81000)
+    assert rooms.leave_participant("a", "busy", "user", 82000)
+    let _ = rooms.tick_timeouts(101999)
+    assert rooms.get_room("a", "busy").is_some()
+    let _ = rooms.tick_timeouts(102000)
+    assert rooms.get_room("a", "busy").is_none()
+}
+
+priv fn message(tenant: str, sender: str, topic: str, epoch: u64) -> DataPacket {
+    DataPacket {
+        tenant_id: tenant.clone(), room_name: "one", sender_identity: sender.clone(),
+        topic: topic.clone(), payload: [], reliable: true, epoch,
+    }
+}
+
+test "session data membership, publish permissions and room-local cancellation watermark" {
+    let rooms = RoomStore.new(customers())
+    for id in ["a", "b"] {
+        assert rooms.create_room(id, "one", default_room_limits(), 0)
+        assert rooms.join_participant(visitor(id, "guest", "one"), "one", .Visitor, .Opus, 1)
+    }
+    let agent = visitor("a", "agent", "one")
+    assert rooms.join_participant(agent, "one", .Agent, .Red, 2)
+    let muted = visitor("b", "muted", "one")
+    muted.grant.can_publish_data = false
+    assert rooms.join_participant(muted, "one", .Agent, .Red, 2)
+    assert rooms.route_data(message("a", "guest", "unknown", 10)).is_none()
+    assert rooms.route_data(message("b", "agent", "concierge.cancel", 10)).is_none()
+    assert rooms.route_data(message("b", "muted", "concierge.cancel", 10)).is_none()
+    let .Some(targets) = rooms.route_data(message("a", "guest", "concierge.cancel", 7)) else {
+        assert false; return
+    }
+    assert targets.len() == 1 && targets[0] == "agent"
+    assert rooms.route_data(message("a", "guest", "concierge.cancel", 6)).is_none()
+    for topic in ["concierge.action", "concierge.page", "lk.chat", "concierge.control"] {
+        assert rooms.route_data(message("a", "agent", topic, 6)).is_none()
+        assert rooms.route_data(message("a", "agent", topic, 7)).is_none()
+        assert rooms.route_data(message("a", "agent", topic, 8)).is_some()
+        assert rooms.route_data(message("b", "guest", topic, 7)).is_some()
+    }
+}
+
+priv fn dispatch_request(id: str, metadata: str) -> DispatchRequest {
+    DispatchRequest {
+        tenant_id: id.clone(), room_name: "one", agent_name: "guide", metadata_json: metadata.clone(),
+    }
+}
+
+test "session invalid dispatch metadata rolls back only a newly created room" {
+    let tenants = customers()
+    let jobs = DispatchRegistry.new(tenants)
+    let rooms = RoomStore.new(tenants)
+    assert rooms.create_room("b", "one", default_room_limits(), 0)
+    let invalid = [
+        "{", "{}", r#"{"agentIdentity":"x"}"#, r#"{"participantIdentity":"x"}"#,
+        r#"{"agentIdentity":"","participantIdentity":"x"}"#,
+        r#"{"agentIdentity":"x","participantIdentity":""}"#,
+        r#"{"agentIdentity":"x","participantIdentity":"y","host":null}"#,
+        r#"{"agentIdentity":"x","participantIdentity":"y","host":[]}"#,
+        r#"{"agentIdentity":"x","participantIdentity":"y","host":{"key":1}}"#,
+        r#"{"agentIdentity":"x","participantIdentity":"y","host":{"1234567890123456789012345678901é":""}}"#,
+        r#"{"agentIdentity":"x","participantIdentity":"y","host":{"key":"12345678901234567890123456789012345678901234567890123456789012345"}}"#,
+        r#"{"agentIdentity":"x","participantIdentity":"y","host":{"1":"","2":"","3":"","4":"","5":"","6":"","7":"","8":"","9":""}}"#,
+    ]
+    for metadata in invalid {
+        let bad = dispatch_request("a", metadata)
+        assert provision_session_with_dispatch(mut rooms, mut jobs, bad, 10).is_none()
+        assert rooms.get_room("a", "one").is_none()
+        assert rooms.get_room("b", "one").is_some()
+        assert jobs.list_dispatches("a", "one").is_empty()
+    }
+    assert provision_session_with_dispatch(mut rooms, mut jobs, dispatch_request("b", "{}"), 10).is_none()
+    assert rooms.get_room("b", "one").is_some()
+    let valid = dispatch_request("a", r#"{"agentIdentity":"bot","participantIdentity":"guest","dispatchedAt":123,"host":{"12345678901234567890123456789012":"1234567890123456789012345678901234567890123456789012345678901234","2":"","3":"","4":"","5":"","6":"","7":"","8":""}}"#)
+    let .Some(job) = provision_session_with_dispatch(mut rooms, mut jobs, valid, 123) else {
+        assert false; return
+    }
+    assert job.agent_identity == "bot" && job.participant_identity == "guest"
+    assert job.dispatched_at_ms == 123 && job.state == .Pending
+    assert rooms.get_room("a", "one").is_some()
+    assert jobs.list_dispatches("a", "one").len() == 1
+}
+
+test "session dispatch claims are exclusive and transitions are tenant-scoped" {
+    let jobs = DispatchRegistry.new(customers())
+    let meta = r#"{"agentIdentity":"bot","participantIdentity":"user"}"#
+    let .Some(a) = jobs.create_dispatch(dispatch_request("a", meta), 1) else { assert false; return }
+    assert jobs.list_dispatches("b", "one").is_empty()
+    assert jobs.list_dispatches("a", "two").is_empty()
+    assert jobs.claim_pending_job("b", "guide").is_none()
+    assert jobs.claim_pending_job("a", "other").is_none()
+    assert !jobs.accept_job("a", a.dispatch_id)
+    let .Some(claimed) = jobs.claim_pending_job("a", "guide") else { assert false; return }
+    assert claimed.dispatch_id == a.dispatch_id
+    assert jobs.claim_pending_job("a", "guide").is_none()
+    assert !jobs.accept_job("b", a.dispatch_id)
+    assert !jobs.complete_job("a", a.dispatch_id)
+    assert jobs.accept_job("a", a.dispatch_id)
+    assert !jobs.reject_job("a", a.dispatch_id)
+    assert jobs.complete_job("a", a.dispatch_id)
+    assert !jobs.complete_job("a", a.dispatch_id)
+    assert jobs.list_dispatches("a", "one")[0].state == .Completed
+    let .Some(b) = jobs.create_dispatch(dispatch_request("b", meta), 2) else { assert false; return }
+    assert jobs.claim_pending_job("b", "guide").is_some()
+    assert jobs.reject_job("b", b.dispatch_id)
+    assert !jobs.accept_job("b", b.dispatch_id)
+    assert jobs.list_dispatches("b", "one")[0].state == .Rejected
+    assert !jobs.delete_dispatch("b", a.dispatch_id)
+    assert jobs.delete_dispatch("a", a.dispatch_id)
+    assert jobs.list_dispatches("a", "one").is_empty()
+    assert jobs.list_dispatches("b", "one").len() == 1
+}
+
+priv fn profile_applied(update: ProfileUpdate) -> bool {
+    match update { .Applied(_) => true, .NotAllowed => false, .LimitExceeded => false }
+}
+
+priv fn profile_limited(update: ProfileUpdate) -> bool {
+    match update { .Applied(_) => false, .NotAllowed => false, .LimitExceeded => true }
+}
+
+test "room participant attributes merge by key and never bypass the metadata grant" {
+    let rooms = RoomStore.new(customers())
+    assert rooms.create_room("a", "one", default_room_limits(), 0)
+    let guest = visitor("a", "guest", "one")
+    let agent = visitor("a", "guide", "one")
+    agent.grant.can_update_own_metadata = true
+    assert !profile_applied(rooms.update_participant_profile(agent, "one", "", "", [("k", "v")]))
+    assert rooms.join_participant(guest, "one", .Visitor, .Opus, 1)
+    assert rooms.join_participant(agent, "one", .Agent, .Red, 1)
+
+    // Neither the visitor nor a visitor whose claims were altered after joining may update.
+    assert !profile_applied(rooms.update_participant_profile(guest, "one", "Admin", "x", [("lk.agent.state", "listening")]))
+    let altered = guest.clone()
+    altered.grant.can_update_own_metadata = true
+    assert !profile_applied(rooms.update_participant_profile(altered, "one", "Admin", "x", [("lk.agent.state", "listening")]))
+    let foreign = agent.clone()
+    foreign.tenant_id = "b"
+    assert !profile_applied(rooms.update_participant_profile(foreign, "one", "", "", [("k", "v")]))
+    assert !profile_applied(rooms.update_participant_profile(agent, "two", "", "", [("k", "v")]))
+    let .Some(before) = rooms.get_room("a", "one") else { assert false; return }
+    let .Some(visitor_member) = before.participants.get_view("guest") else { assert false; return }
+    assert visitor_member.name == "Visitor" && visitor_member.metadata == ""
+    assert visitor_member.attributes == [("humanaize.voice", "on")]
+
+    assert profile_applied(rooms.update_participant_profile(agent, "one", "Aux", "m", [("lk.agent.state", "listening"), ("temp", "1")]))
+    let .Applied(profile) = rooms.update_participant_profile(agent, "one", "", "", [("lk.agent.state", "thinking"), ("temp", "")]) else { assert false; return }
+    assert profile.name == "Aux" && profile.metadata == "m"
+    assert profile.attributes == [("humanaize.voice", "on"), ("lk.agent.state", "thinking")]
+}
+
+test "room participant profile limits accept the maximum and refuse one byte more unchanged" {
+    let rooms = RoomStore.new(customers())
+    assert rooms.create_room("a", "one", default_room_limits(), 0)
+    let agent = visitor("a", "guide", "one")
+    agent.voice_attr = .None
+    agent.grant.can_update_own_metadata = true
+    assert rooms.join_participant(agent, "one", .Agent, .Red, 1)
+    assert profile_applied(rooms.update_participant_profile(agent, "one", "n".repeat(256), "m".repeat(64_000), [("k", "v".repeat(63_999))]))
+    assert profile_limited(rooms.update_participant_profile(agent, "one", "n".repeat(257), "", []))
+    assert profile_limited(rooms.update_participant_profile(agent, "one", "", "m".repeat(64_001), []))
+    assert profile_limited(rooms.update_participant_profile(agent, "one", "changed", "", [("j", "v")]))
+    let .Some(room) = rooms.get_room("a", "one") else { assert false; return }
+    let .Some(member) = room.participants.get_view("guide") else { assert false; return }
+    assert member.name.len() == 256 && member.metadata.len() == 64_000 && member.attributes.len() == 1
+}

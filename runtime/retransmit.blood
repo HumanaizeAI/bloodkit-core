@@ -1,0 +1,58 @@
+// One buffer per subscriber track. Store only the final RTP bytes sent on
+// that binding so a retry uses the original RTP header and payload.
+namespace bloodkit_runtime
+
+priv struct RetransmitPacket {
+    extended_seq: u64 = 0,
+    sent_ms: u64 = 0,
+    attempts: u8 = 0,
+    wire: Vec<u8>,
+}
+
+priv struct RtpRetransmitBuffer {
+    ssrc: u32,
+    window: bloodkit.Window,
+    slots: Vec<RetransmitPacket>,
+}
+
+priv fn new_retransmit_buffer(ssrc: u32) -> RtpRetransmitBuffer {
+    RtpRetransmitBuffer {
+        ssrc: ssrc,
+        window: bloodkit.new_window(),
+        slots: [],
+    }
+}
+
+priv fn remember_rtp(mut b: RtpRetransmitBuffer, wire: [u8], now_ms: u64) {
+    if wire.len() < 12 || wire.len() > 1500 || wire[0] / 64 != 2 { return }
+    if read_be(wire[8..12]) != b.ssrc.to_u64() { return }
+    let seq = read_be(wire[2..4]).to_u16()
+    // Match bloodkit.Window's 64-sequence history, including late repairs.
+    if b.slots.is_empty() {
+        b.slots = Vec.filled<RetransmitPacket>(64, RetransmitPacket { wire: [] })
+    }
+    match b.window.observe(seq) {
+        .Old | .Ambiguous | .Duplicate => { return },
+        .First | .Advance | .Repair => {},
+    }
+    let high = b.window.highest()
+    let age = rtcp_distance(seq, (high % 65536).to_u16())
+    b.slots[seq.to_u64() % 64] = RetransmitPacket {
+        extended_seq: high - age,
+        sent_ms: now_ms,
+        wire: wire.to_vec(),
+    }
+}
+
+priv fn take_retransmit(mut b: RtpRetransmitBuffer, media_ssrc: u32, seq: u16, now_ms: u64) -> Option<Vec<u8>> {
+    if media_ssrc != b.ssrc || b.slots.is_empty() { return .None }
+    let at = seq.to_u64() % 64
+    // Sparse jumps can leave an old slot intact even across a full rollover.
+    let extended = b.slots[at].extended_seq
+    if extended % 65536 != seq.to_u64() || b.window.highest() - extended >= 64 { return .None }
+    let sent = b.slots[at].sent_ms
+    if now_ms < sent || now_ms - sent >= 1000 { return .None }
+    if b.slots[at].wire.is_empty() || b.slots[at].attempts >= 2 { return .None }
+    b.slots[at].attempts += 1
+    .Some(b.slots[at].wire.clone())
+}

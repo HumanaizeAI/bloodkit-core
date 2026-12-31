@@ -1,0 +1,41 @@
+namespace bloodkit_runtime
+
+test "tenants sharing a room name reclaim their single room slots independently" {
+    let tenants = TenantRegistry.new()
+    for id in ["north", "south"] {
+        assert tenants.register(TenantConfig {
+            tenant_id: id.clone(), api_key: "key-$id", api_secret: "test-only-$id",
+            agent_name: "guide", max_rooms: 1,
+        })
+    }
+    let rooms = RoomStore.new(tenants)
+    let limits = default_room_limits()
+    assert rooms.create_room("north", "shared", limits, 0)
+    assert !rooms.create_room("north", "next", limits, 1)
+    assert rooms.list_rooms("south").is_empty()
+    assert rooms.create_room("south", "shared", limits, 2)
+    for id in ["north", "south"] {
+        let .Some(room) = rooms.get_room(id, "shared") else { assert false; return }
+        assert room.tenant_id == id
+    }
+
+    assert rooms.delete_room("north", "shared")
+    assert !rooms.delete_room("north", "shared")
+    assert rooms.get_room("north", "shared").is_none()
+    assert rooms.list_rooms("north").is_empty()
+    assert rooms.get_room("south", "shared").is_some()
+    assert !rooms.create_room("south", "other", limits, 3)
+    assert rooms.create_room("north", "next", limits, 4)
+
+    let north = rooms.list_rooms("north")
+    let south = rooms.list_rooms("south")
+    assert north.len() == 1 && north[0] == "next"
+    assert south.len() == 1 && south[0] == "shared"
+    assert !rooms.delete_room("south", "next")
+    assert rooms.delete_room("south", "shared")
+    assert rooms.get_room("south", "shared").is_none()
+    assert !rooms.create_room("north", "shared", limits, 5)
+    assert rooms.create_room("south", "other", limits, 6)
+    assert rooms.get_room("north", "next").is_some()
+    assert rooms.get_room("south", "other").is_some()
+}

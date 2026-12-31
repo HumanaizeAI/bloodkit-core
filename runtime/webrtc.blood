@@ -1,0 +1,287 @@
+// Blood bindings for established native WebRTC transport:
+// libjuice (ICE/STUN/TURN) + Passive ICE-TCP (RFC 6544/4571) +
+// OpenSSL (DTLS 1.2 / RFC 5764) + Cisco libsrtp2 (SRTP/SRTCP) + libusrsctp (RFC 8831/8832 DataChannels).
+namespace bloodkit_runtime
+
+pub shareable extern service NativeWebRtc {
+    fn create(
+        is_client: u8,
+        use_ice: u8,
+        bind_addr: [u8],
+        stun_host: [u8],
+        stun_port: u16,
+    ) -> u64 = "bk_webrtc_create"
+    fn set_dtls_role(handle: u64, is_client: u8) -> i32 = "bk_webrtc_set_dtls_role"
+    fn add_turn(handle: u64, host: [u8], port: u16, user: [u8], pass: [u8]) -> i32 = "bk_webrtc_add_turn"
+    fn enable_ice_tcp(handle: u64, bind_addr: [u8], port: u16) -> u16 = "bk_webrtc_enable_ice_tcp"
+    fn enable_sctp(handle: u64, local_port: u16, remote_port: u16) -> i32 = "bk_webrtc_enable_sctp"
+    fn open_datachannel(handle: u64, label: [u8], reliable: u8) -> i32 = "bk_webrtc_open_datachannel"
+    fn poll_transport(handle: u64) -> i32 = "bk_webrtc_poll_transport"
+    fn destroy(handle: u64) = "bk_webrtc_destroy"
+    fn local_fingerprint(handle: u64, mut out: [u8]) -> i32 = "bk_webrtc_local_fingerprint"
+    fn set_remote_fingerprint(handle: u64, fp: [u8]) -> i32 = "bk_webrtc_set_remote_fingerprint"
+    fn ice_gather(handle: u64) -> i32 = "bk_webrtc_ice_gather"
+    fn ice_local_sdp(handle: u64, mut out: [u8]) -> i32 = "bk_webrtc_ice_local_sdp"
+    fn ice_set_remote_sdp(handle: u64, sdp: [u8]) -> i32 = "bk_webrtc_ice_set_remote_sdp"
+    fn ice_add_remote_candidate(handle: u64, cand: [u8]) -> i32 = "bk_webrtc_ice_add_remote_candidate"
+    fn ice_remote_gathering_done(handle: u64) -> i32 = "bk_webrtc_ice_remote_gathering_done"
+    fn ice_pop_local_candidate(handle: u64, mut out: [u8]) -> i32 = "bk_webrtc_ice_pop_local_candidate"
+    fn ice_state(handle: u64) -> i32 = "bk_webrtc_ice_state"
+    fn ice_tcp_active(handle: u64) -> i32 = "bk_webrtc_ice_tcp_active"
+    fn dtls_step(handle: u64) -> i32 = "bk_webrtc_dtls_step"
+    fn feed_datagram(handle: u64, data: [u8]) -> i32 = "bk_webrtc_feed_datagram"
+    fn pop_outbound(handle: u64, mut out: [u8]) -> i32 = "bk_webrtc_pop_outbound"
+    fn send_rtp(handle: u64, rtp: [u8]) -> i32 = "bk_webrtc_send_rtp"
+    fn recv_rtp(handle: u64, mut out: [u8]) -> i32 = "bk_webrtc_recv_rtp"
+    fn send_rtcp(handle: u64, rtcp: [u8]) -> i32 = "bk_webrtc_send_rtcp"
+    fn recv_rtcp(handle: u64, mut out: [u8]) -> i32 = "bk_webrtc_recv_rtcp"
+    fn send_dc(handle: u64, data: [u8], reliable: u8) -> i32 = "bk_webrtc_send_dc"
+    fn recv_dc(handle: u64, mut out: [u8], mut out_reliable: u8) -> i32 = "bk_webrtc_recv_dc"
+    fn dc_state(handle: u64) -> i32 = "bk_webrtc_dc_state"
+    fn stats(handle: u64, mut out: [u64]) -> i32 = "bk_webrtc_stats"
+}
+
+@derive(Copy, std.Eq)
+pub struct WebRtcStats {
+    pub srtp_protected: u64,
+    pub srtp_unprotected: u64,
+    pub dtls_ready: bool,
+    pub fp_verified: bool,
+    pub srtcp_protected: u64,
+    pub srtcp_unprotected: u64,
+    pub dc_sent: u64,
+    pub dc_received: u64,
+}
+
+@derive(Copy)
+pub struct WebRtcSession {
+    pub handle: u64,
+}
+
+pub fn webrtc_create_mem(is_client: bool) -> Option<WebRtcSession> needs { NativeWebRtc } {
+    let role = if is_client { 1u8 } else { 0u8 }
+    let h = NativeWebRtc.create(role, 0u8, b"", b"", 0u16)
+    if h == 0 { return .None }
+    .Some(WebRtcSession { handle: h })
+}
+
+pub fn webrtc_create_ice(
+    is_client: bool,
+    bind_addr: str,
+    stun_host: str,
+    stun_port: u16,
+) -> Option<WebRtcSession> needs { NativeWebRtc } {
+    let role = if is_client { 1u8 } else { 0u8 }
+    let bind_bytes = std.bytes.of_str(bind_addr)
+    let stun_bytes = std.bytes.of_str(stun_host)
+    let h = NativeWebRtc.create(role, 1u8, bind_bytes.view_of(), stun_bytes.view_of(), stun_port)
+    if h == 0 { return .None }
+    .Some(WebRtcSession { handle: h })
+}
+
+pub fn WebRtcSession.close(s: WebRtcSession) needs { NativeWebRtc } {
+    if s.handle != 0 {
+        NativeWebRtc.destroy(s.handle)
+    }
+}
+
+pub fn WebRtcSession.set_dtls_role(s: WebRtcSession, is_client: bool) -> bool needs { NativeWebRtc } {
+    NativeWebRtc.set_dtls_role(s.handle, if is_client { 1u8 } else { 0u8 }) == 1
+}
+
+pub fn WebRtcSession.enable_ice_tcp(s: WebRtcSession, bind_addr: str, port: u16) -> u16 needs { NativeWebRtc } {
+    let b = std.bytes.of_str(bind_addr)
+    NativeWebRtc.enable_ice_tcp(s.handle, b.view_of(), port)
+}
+
+pub fn WebRtcSession.enable_sctp(s: WebRtcSession, local_port: u16, remote_port: u16) -> bool needs { NativeWebRtc } {
+    NativeWebRtc.enable_sctp(s.handle, local_port, remote_port) == 1
+}
+
+pub fn WebRtcSession.open_datachannel(s: WebRtcSession, label: str, reliable: bool) -> bool needs { NativeWebRtc } {
+    let b = std.bytes.of_str(label)
+    NativeWebRtc.open_datachannel(s.handle, b.view_of(), if reliable { 1u8 } else { 0u8 }) == 1
+}
+
+pub fn WebRtcSession.poll_transport(s: WebRtcSession) -> bool needs { NativeWebRtc } {
+    NativeWebRtc.poll_transport(s.handle) == 1
+}
+
+pub fn WebRtcSession.local_fingerprint(s: WebRtcSession) -> Option<str> needs { NativeWebRtc } {
+    let buf: [u8; 96] = [0u8; 96]
+    let n = NativeWebRtc.local_fingerprint(s.handle, mut buf)
+    if n <= 0 { return .None }
+    match try { std.text.from_utf8_slice(buf[..n.to_u64()])? } {
+        .Ok(fp) => .Some(fp),
+        .Err(_) => .None,
+    }
+}
+
+pub fn WebRtcSession.set_remote_fingerprint(s: WebRtcSession, fp: str) -> bool needs { NativeWebRtc } {
+    let bytes = std.bytes.of_str(fp)
+    NativeWebRtc.set_remote_fingerprint(s.handle, bytes.view_of()) == 1
+}
+
+pub fn WebRtcSession.ice_gather(s: WebRtcSession) -> bool needs { NativeWebRtc } {
+    NativeWebRtc.ice_gather(s.handle) == 1
+}
+
+pub fn WebRtcSession.ice_local_sdp(s: WebRtcSession) -> Option<str> needs { NativeWebRtc } {
+    let buf: [u8; 4096] = [0u8; 4096]
+    let n = NativeWebRtc.ice_local_sdp(s.handle, mut buf)
+    if n <= 0 { return .None }
+    match try { std.text.from_utf8_slice(buf[..n.to_u64()])? } {
+        .Ok(desc) => .Some(desc),
+        .Err(_) => .None,
+    }
+}
+
+pub fn WebRtcSession.ice_set_remote_sdp(s: WebRtcSession, sdp: str) -> bool needs { NativeWebRtc } {
+    let bytes = std.bytes.of_str(sdp)
+    NativeWebRtc.ice_set_remote_sdp(s.handle, bytes.view_of()) == 1
+}
+
+pub fn WebRtcSession.ice_add_remote_candidate(s: WebRtcSession, cand: str) -> bool needs { NativeWebRtc } {
+    let bytes = std.bytes.of_str(cand)
+    NativeWebRtc.ice_add_remote_candidate(s.handle, bytes.view_of()) == 1
+}
+
+pub fn WebRtcSession.ice_remote_gathering_done(s: WebRtcSession) -> bool needs { NativeWebRtc } {
+    NativeWebRtc.ice_remote_gathering_done(s.handle) == 1
+}
+
+pub fn WebRtcSession.ice_pop_local_candidate(s: WebRtcSession) -> Option<str> needs { NativeWebRtc } {
+    let buf: [u8; 512] = [0u8; 512]
+    let n = NativeWebRtc.ice_pop_local_candidate(s.handle, mut buf)
+    if n <= 0 { return .None }
+    match try { std.text.from_utf8_slice(buf[..n.to_u64()])? } {
+        .Ok(cand) => .Some(cand),
+        .Err(_) => .None,
+    }
+}
+
+pub fn WebRtcSession.ice_state(s: WebRtcSession) -> i32 needs { NativeWebRtc } {
+    NativeWebRtc.ice_state(s.handle)
+}
+
+pub fn WebRtcSession.ice_tcp_active(s: WebRtcSession) -> bool needs { NativeWebRtc } {
+    NativeWebRtc.ice_tcp_active(s.handle) == 1
+}
+
+pub fn WebRtcSession.dtls_step(s: WebRtcSession) -> i32 needs { NativeWebRtc } {
+    NativeWebRtc.dtls_step(s.handle)
+}
+
+pub fn WebRtcSession.feed_datagram(s: WebRtcSession, data: [u8]) -> bool needs { NativeWebRtc } {
+    NativeWebRtc.feed_datagram(s.handle, data) == 1
+}
+
+pub fn WebRtcSession.pop_outbound(s: WebRtcSession) -> Option<Vec<u8>> needs { NativeWebRtc } {
+    let buf: [u8; 4096] = [0u8; 4096]
+    let n = NativeWebRtc.pop_outbound(s.handle, mut buf)
+    if n <= 0 { return .None }
+    let out = std.bytes.Bytes.with_capacity(n.to_u64())
+    out.push_bytes(buf[..n.to_u64()])
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+pub fn WebRtcSession.send_rtp(s: WebRtcSession, rtp: [u8]) -> Option<u64> needs { NativeWebRtc } {
+    let n = NativeWebRtc.send_rtp(s.handle, rtp)
+    if n <= 0 { return .None }
+    .Some(n.to_u64())
+}
+
+pub fn WebRtcSession.recv_rtp(s: WebRtcSession) -> Option<Vec<u8>> needs { NativeWebRtc } {
+    let buf: [u8; 2048] = [0u8; 2048]
+    let n = NativeWebRtc.recv_rtp(s.handle, mut buf)
+    if n <= 0 { return .None }
+    let out = std.bytes.Bytes.with_capacity(n.to_u64())
+    out.push_bytes(buf[..n.to_u64()])
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+pub fn WebRtcSession.send_rtcp(s: WebRtcSession, rtcp: [u8]) -> Option<u64> needs { NativeWebRtc } {
+    let n = NativeWebRtc.send_rtcp(s.handle, rtcp)
+    if n <= 0 { return .None }
+    .Some(n.to_u64())
+}
+
+pub fn WebRtcSession.recv_rtcp(s: WebRtcSession) -> Option<Vec<u8>> needs { NativeWebRtc } {
+    let buf: [u8; 2048] = [0u8; 2048]
+    let n = NativeWebRtc.recv_rtcp(s.handle, mut buf)
+    if n <= 0 { return .None }
+    let out = std.bytes.Bytes.with_capacity(n.to_u64())
+    out.push_bytes(buf[..n.to_u64()])
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+pub fn WebRtcSession.send_dc(s: WebRtcSession, data: [u8], reliable: bool) -> Option<u64> needs { NativeWebRtc } {
+    let n = NativeWebRtc.send_dc(s.handle, data, if reliable { 1u8 } else { 0u8 })
+    if n <= 0 { return .None }
+    .Some(n.to_u64())
+}
+
+pub fn WebRtcSession.recv_dc(s: WebRtcSession) -> Option<(Vec<u8>, bool)> needs { NativeWebRtc } {
+    let buf: [u8; 16384] = [0u8; 16384]
+    let rel: u8 = 0
+    let n = NativeWebRtc.recv_dc(s.handle, mut buf, mut rel)
+    if n <= 0 { return .None }
+    let out = std.bytes.Bytes.with_capacity(n.to_u64())
+    out.push_bytes(buf[..n.to_u64()])
+    .Some((std.bytes.Bytes.into_vec(move out), rel != 0))
+}
+
+pub fn WebRtcSession.dc_state(s: WebRtcSession) -> i32 needs { NativeWebRtc } {
+    NativeWebRtc.dc_state(s.handle)
+}
+
+pub fn WebRtcSession.stats(s: WebRtcSession) -> WebRtcStats needs { NativeWebRtc } {
+    let raw: [u64; 8] = [0u64; 8]
+    let _ = NativeWebRtc.stats(s.handle, mut raw)
+    WebRtcStats {
+        srtp_protected: raw[0],
+        srtp_unprotected: raw[1],
+        dtls_ready: raw[2] != 0,
+        fp_verified: raw[3] != 0,
+        srtcp_protected: raw[4],
+        srtcp_unprotected: raw[5],
+        dc_sent: raw[6],
+        dc_received: raw[7],
+    }
+}
+
+// Pump deterministic memory-pipe DTLS 1.2 + RFC 5764 SRTP handshake between two peers.
+pub fn drive_mem_dtls_handshake(client: WebRtcSession, server: WebRtcSession) -> bool needs { NativeWebRtc } {
+    let round = 0u64
+    while round < 32 {
+        let cs = client.dtls_step()
+        let ss = server.dtls_step()
+        if cs == 0 || ss == 0 { return false }
+        let moved = false
+        while true {
+            match client.pop_outbound() {
+                .Some(dgram) => {
+                    moved = true
+                    if !server.feed_datagram(dgram.view_of()) { return false }
+                },
+                .None => { break },
+            }
+        }
+        while true {
+            match server.pop_outbound() {
+                .Some(dgram) => {
+                    moved = true
+                    if !client.feed_datagram(dgram.view_of()) { return false }
+                },
+                .None => { break },
+            }
+        }
+        let cs2 = client.dtls_step()
+        let ss2 = server.dtls_step()
+        if cs2 == 2 && ss2 == 2 { return true }
+        if cs2 == 0 || ss2 == 0 { return false }
+        if !moved { return false }
+        round += 1
+    }
+    false
+}

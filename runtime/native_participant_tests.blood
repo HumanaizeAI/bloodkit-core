@@ -1,0 +1,303 @@
+// Offline tests for the in-process Demo's room seat and speaking track. Connections are
+// loopback sockets and in-memory transports, and every deadline uses an injected clock.
+namespace bloodkit_runtime
+
+// True once a peer accepted Demo's track and its transport is up. Speech sent earlier is lost.
+priv fn BloodKitDaemon.native_participant_audible(d: BloodKitDaemon, active: NativeDemoJob) -> bool {
+    for c in d.conns {
+        if c.closed || !in_native_room(c, active) { continue }
+        if native_binding(c, active) is .Some(k) {
+            if c.sub_tracks[k].reported { return true }
+        }
+    }
+    false
+}
+
+priv fn np_claims(tenant_id: str, identity: str, room: str) -> AuthClaims {
+    let claims = nk_worker_claims(tenant_id, identity)
+    claims.grant = VideoGrant {
+        room_join: true, room_create: false, room_list: false, room_admin: false,
+        room: room.clone(), can_publish: true, can_subscribe: true, can_publish_data: true,
+        can_update_own_metadata: false, agent: false,
+    }
+    claims
+}
+
+// Native Demo for tenant "demo" only. Sockets are opened up front because accepting one runs
+// a step on the real clock, which would expire rooms created on the injected one.
+priv fn np_setup(mut clients: Vec<i32>, count: u64) -> Option<BloodKitDaemon> needs { NativeCrypto, NativeWebRtc, NativeNet } {
+    let .Some(d) = nk_daemon([
+        nk_tenant("demo", "demo-frontdesk-preview", true),
+        nk_tenant("bravo", "auxiliary-agent", false),
+    ]) else { return .None }
+    for _ in 0..count {
+        let .Some(fd) = net_connect_ipv4("127.0.0.1", d.bound_port) else { return .None }
+        d.step(2000)
+        clients.push(fd)
+    }
+    if d.conns.len() != count { return .None }
+    .Some(d)
+}
+
+priv fn np_join(mut d: BloodKitDaemon, idx: u64, tenant_id: str, identity: str, room: str, now_ms: u64) needs { NativeWebRtc, NativeNet } {
+    let claims = np_claims(tenant_id, identity, room)
+    d.conns[idx].phase = .RtcWs
+    d.conns[idx].proto_mode = true
+    d.conns[idx].participant_sid = "PA_np_$idx"
+    d.conns[idx].tenant_id = tenant_id.clone()
+    d.conns[idx].room_name = room.clone()
+    d.conns[idx].identity = identity.clone()
+    d.conns[idx].claims = .Some(claims)
+    init_rtc_proto_session(mut d, idx, now_ms)
+}
+
+// Exercise the actual native dispatch and participant pump.
+priv fn np_tick(mut d: BloodKitDaemon, now_ms: u64) needs { NativeWebRtc, NativeNet } {
+    d.host.expire_rooms(now_ms)
+    pump_webrtc_and_agents(mut d, now_ms)
+    cleanup_closed_conns(mut d, now_ms)
+}
+
+// A room with a dispatched native job, and the job once claimed.
+priv fn np_room(mut d: BloodKitDaemon, room: str, now_ms: u64) -> Option<NativeDemoJob> needs { NativeWebRtc, NativeNet } {
+    if !d.host.rooms.create_room("demo", room, default_room_limits(), now_ms) { return .None }
+    let _ = nk_create_dispatch(mut d, "demo", room, "demo-frontdesk-preview", "visitor", now_ms)
+    np_tick(mut d, now_ms)
+    d.native_demo_job_for_room("demo", room)
+}
+
+priv fn np_members(d: BloodKitDaemon, tenant_id: str, room: str) -> Vec<str> {
+    let .Some(r) = d.host.rooms.get_room(tenant_id, room) else { return ["no room"] }
+    [id.clone() for id in r.participants.keys_view()]
+}
+
+// What Demo's peers were told since the last call: its states, and the offers naming its track.
+@derive(std.Eq)
+priv struct NpSeen {
+    states: Vec<u32>,
+    offers: u64,
+}
+
+priv fn np_seen(mut d: BloodKitDaemon, idx: u64, client: i32, active: NativeDemoJob, mark: i64) -> NpSeen needs { NativeWebRtc, NativeNet } {
+    let seen = NpSeen { states: [], offers: 0 }
+    let .Some(track) = native_speaking_track(active) else { assert false; return seen }
+    ks_request(mut d, idx, .Ping(mark))
+    let buf: Vec<u8> = []
+    while true {
+        while decode_ws_frame(buf.view_of()) is .Some((frame, consumed)) {
+            let rest = buf[consumed..].to_vec()
+            buf = move rest
+            match decode_signal_response(frame.payload.view_of()) {
+                .Some(.Update(update)) => {
+                    for p in update.participants {
+                        if p.identity != active.job.agent_identity { continue }
+                        assert p.sid == active.participant_sid && p.name == active.role.display_name() && p.kind == 4u32
+                        assert p.is_publisher && p.tracks.len() == 1
+                        // The website opens the microphone and sends text only after this.
+                        let expected = if p.version == 2u32 { "speaking" } else { "listening" }
+                        assert p.attributes.contains(("lk.agent.state", expected))
+                        assert p.tracks[0].sid == track.sid && p.tracks[0].source == 2u32
+                        seen.states.push(p.state)
+                    }
+                },
+                .Some(.Offer(offer)) => {
+                    for entry in offer.mid_to_track_id {
+                        if entry.1 == track.sid {
+                            assert offer.sdp.contains("a=ssrc:${track.ssrc} ")
+                            seen.offers += 1
+                        }
+                    }
+                },
+                .Some(.Pong(ts)) => { if ts == mark { return seen } },
+                _ => {},
+            }
+        }
+        let .Some(chunk) = net_read_chunk(client, 2000) else { assert false; return seen }
+        let more = std.bytes.Bytes.new()
+        more.push_bytes(buf.view_of())
+        more.push_bytes(chunk.view_of())
+        buf = std.bytes.Bytes.into_vec(move more)
+    }
+    seen
+}
+
+priv fn np_heard_by(mut d: BloodKitDaemon, tenant_id: str, room: str, sender: str, seq: u16) -> Vec<str> {
+    let sent = d.host.forwarder.forward_rtp(tenant_id, room, sender, RtpFrame {
+        payload_type: opus_payload_type(), sequence_number: seq, timestamp: seq.to_u32() * 960u32,
+        ssrc: 7u32, marker: false, codec: .Opus, payload: [0xf8u8, 0xffu8, 0xfeu8],
+        playout_delay_min_ms: .None, playout_delay_max_ms: .None,
+    })
+    [p.subscriber_id.clone() for p in sent]
+}
+
+test "native Demo joins with its visitor and offers one speaking track, in its own tenant only" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let clients: Vec<i32> = []
+        let .Some(d) = np_setup(mut clients, 2) else { assert false; return }
+        let t = nk_now_ms()
+        let .Some(active) = np_room(mut d, "call", t) else { assert false; return }
+        // Alone, it would keep the room open for a visitor who never comes.
+        assert np_members(d, "demo", "call").is_empty()
+
+        np_join(mut d, 0, "demo", "visitor", "call", t)
+        np_join(mut d, 1, "bravo", "visitor", "call", t)
+        np_tick(mut d, t)
+        assert np_members(d, "demo", "call") == ["visitor", "guide-call"]
+        assert np_members(d, "bravo", "call") == ["visitor"]
+        assert d.conns.len() == 2 && d.native_participant_joined(active)
+
+        // The visitor has not answered its first offer, so a second must wait.
+        assert np_seen(mut d, 0, clients[0], active, 1i64) == NpSeen { states: [], offers: 0 }
+        for idx in [0u64, 1u64] { ks_request(mut d, idx, ks_answer([], "recvonly")) }
+        np_tick(mut d, t)
+        np_tick(mut d, t)
+        assert np_seen(mut d, 0, clients[0], active, 2i64) == NpSeen { states: [2u32], offers: 1 }
+        assert np_seen(mut d, 1, clients[1], active, 3i64) == NpSeen { states: [], offers: 0 }
+        assert d.conns[0].sub_tracks.len() == 1 && d.conns[1].sub_tracks.is_empty()
+
+        // Audio flows both ways inside the room and nowhere else.
+        assert np_heard_by(mut d, "demo", "call", "guide-call", 1u16) == ["visitor"]
+        assert np_heard_by(mut d, "demo", "call", "visitor", 1u16) == ["guide-call"]
+        assert np_heard_by(mut d, "bravo", "call", "visitor", 1u16).is_empty()
+
+        // Speech waits for both the accepted track and a live transport.
+        ks_request(mut d, 0, ks_answer([d.conns[0].sub_tracks[0].mid.clone()], "recvonly"))
+        np_tick(mut d, t)
+        assert !d.native_participant_audible(active)
+        let .Some(peer) = ks_connect_subscriber(mut d, 0) else { assert false; return }
+        np_tick(mut d, t)
+        assert d.native_participant_audible(active)
+        d.conns[0].sub_tracks[0].audible_until_ms = t + 250
+        d.sync_native_participants(t)
+        d.sync_native_participants(t + 249)
+        d.sync_native_participants(t + 250)
+        assert d.conns[0].sub_tracks[0].native_version == 3u32
+        assert np_seen(mut d, 0, clients[0], active, 7i64) == NpSeen { states: [2u32, 2u32], offers: 0 }
+        assert np_seen(mut d, 1, clients[1], active, 8i64) == NpSeen { states: [], offers: 0 }
+        peer.close()
+        nk_close(mut d, clients)
+    }
+}
+
+test "native Demo leaves with its last visitor, so the room and the job both expire" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let clients: Vec<i32> = []
+        let .Some(d) = np_setup(mut clients, 1) else { assert false; return }
+        let t = nk_now_ms()
+        let .Some(_) = np_room(mut d, "no-show", t) else { assert false; return }
+        let .Some(active) = np_room(mut d, "call", t) else { assert false; return }
+        np_join(mut d, 0, "demo", "visitor", "call", t)
+        ks_request(mut d, 0, ks_answer([], "recvonly"))
+        np_tick(mut d, t)
+
+        // An occupied room outlives every timeout; one whose visitor never came does not.
+        np_tick(mut d, t + 100_000)
+        assert np_members(d, "demo", "call") == ["visitor", "guide-call"]
+        assert d.host.rooms.get_room("demo", "no-show").is_none()
+        assert d.native_demo_jobs.len() == 1
+
+        d.conns[0].closed = true
+        cleanup_closed_conns(mut d, t + 100_000)
+        assert np_members(d, "demo", "call") == ["guide-call"]
+        np_tick(mut d, t + 100_000)
+        assert np_members(d, "demo", "call").is_empty()
+        assert !d.native_participant_joined(active) && !d.leave_native_participant(active, t + 100_000)
+
+        np_tick(mut d, t + 119_999)
+        assert d.native_demo_jobs.len() == 1
+        np_tick(mut d, t + 120_000)
+        assert d.host.rooms.list_rooms("demo").is_empty()
+        assert d.host.forwarder.room("demo", "call").is_none()
+        assert d.native_demo_jobs.is_empty() && d.host.participants_active == 0
+        nk_close(mut d, clients)
+    }
+}
+
+test "a returning or replaced visitor is introduced to the same native Demo once" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let clients: Vec<i32> = []
+        let .Some(d) = np_setup(mut clients, 3) else { assert false; return }
+        let t = nk_now_ms()
+        let .Some(active) = np_room(mut d, "call", t) else { assert false; return }
+        np_join(mut d, 0, "demo", "visitor", "call", t)
+        ks_request(mut d, 0, ks_answer([], "recvonly"))
+        np_tick(mut d, t)
+
+        // Replaced: the old session ends while Demo keeps its seat. It is cleaned up here.
+        np_join(mut d, 1, "demo", "visitor", "call", t + 1)
+        ks_request(mut d, 1, ks_answer([], "recvonly"))
+        np_tick(mut d, t + 1)
+        assert np_members(d, "demo", "call").len() == 2 && d.conns.len() == 2
+        assert np_seen(mut d, 0, clients[1], active, 1i64) == NpSeen { states: [2u32], offers: 1 }
+
+        // Gone and back before the departure timeout.
+        d.conns[0].closed = true
+        cleanup_closed_conns(mut d, t + 2)
+        np_tick(mut d, t + 2)
+        assert np_members(d, "demo", "call").is_empty()
+        np_join(mut d, 0, "demo", "visitor", "call", t + 10_000)
+        ks_request(mut d, 0, ks_answer([], "recvonly"))
+        np_tick(mut d, t + 10_000)
+        np_tick(mut d, t + 90_000)
+        assert np_members(d, "demo", "call") == ["visitor", "guide-call"]
+        assert np_seen(mut d, 0, clients[2], active, 2i64) == NpSeen { states: [2u32], offers: 1 }
+        nk_close(mut d, clients)
+    }
+}
+
+test "ending or removing native Demo tells the visitor once, completes the job and keeps the room" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        for removed_by_customer in [false, true] {
+            let clients: Vec<i32> = []
+            let .Some(d) = np_setup(mut clients, 1) else { assert false; return }
+            let t = nk_now_ms()
+            let .Some(active) = np_room(mut d, "call", t) else { assert false; return }
+            let id = active.job.dispatch_id.clone()
+            np_join(mut d, 0, "demo", "visitor", "call", t)
+            ks_request(mut d, 0, ks_answer([], "recvonly"))
+            np_tick(mut d, t)
+            assert np_members(d, "demo", "call").len() == 2
+
+            if removed_by_customer {
+                // The state RemoveParticipant leaves behind. Demo must not walk back in.
+                assert d.host.rooms.leave_participant("demo", "call", "guide-call", t + 1)
+                d.host.forwarder.remove_participant("demo", "call", "guide-call")
+            } else {
+                assert d.end_native_participant(id, t + 1)
+            }
+            np_tick(mut d, t + 1)
+            np_tick(mut d, t + 2)
+            assert !d.end_native_participant(id, t + 2)
+            assert np_members(d, "demo", "call") == ["visitor"]
+            assert d.native_demo_jobs.is_empty()
+            assert nk_dispatch_state(d, "demo", "call", id) == .Some(.Completed)
+            assert np_seen(mut d, 0, clients[0], active, 1i64) == NpSeen { states: [2u32, 3u32], offers: 1 }
+            assert !d.conns[0].sub_tracks[0].active
+            assert np_heard_by(mut d, "demo", "call", "visitor", 1u16).is_empty()
+            nk_close(mut d, clients)
+        }
+    }
+}
+
+test "native Demo never displaces a session with its identity, and joins only for a job it holds" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let clients: Vec<i32> = []
+        let .Some(d) = np_setup(mut clients, 2) else { assert false; return }
+        let t = nk_now_ms()
+        let .Some(active) = np_room(mut d, "call", t) else { assert false; return }
+        np_join(mut d, 0, "demo", "guide-call", "call", t)
+        np_tick(mut d, t)
+        assert !d.native_participant_joined(active) && !d.leave_native_participant(active, t)
+        assert np_members(d, "demo", "call") == ["guide-call"]
+        assert np_heard_by(mut d, "demo", "call", "someone", 1u16) == ["guide-call"]
+
+        np_join(mut d, 1, "bravo", "visitor", "call", t)
+        let foreign = active.clone()
+        foreign.job.tenant_id = "bravo"
+        assert !d.join_native_participant(foreign, t)
+        d.native_demo_jobs.push(foreign.clone())
+        assert !d.join_native_participant(foreign, t)
+        assert np_members(d, "bravo", "call") == ["visitor"]
+        nk_close(mut d, clients)
+    }
+}

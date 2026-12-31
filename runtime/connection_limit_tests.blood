@@ -1,0 +1,113 @@
+// Offline regression tests for connection limits: the daemon keeps polling, accepting and
+// answering with many sockets open. Filler connections use descriptor -1, which poll and
+// close ignore, so the tests open few real sockets.
+namespace bloodkit_runtime
+
+// Add copies of an attached connection. The number in identity records arrival order.
+priv fn limit_fill(mut d: BloodKitDaemon, phase: ConnPhase, count: u64) {
+    let filler = d.conns[0].clone()
+    filler.fd = -1
+    filler.phase = phase
+    for n in 0..count {
+        filler.identity = "$n"
+        d.conns.push(filler.clone())
+    }
+}
+
+// Send one GET over a new connection and return the start of the response.
+priv fn limit_get(mut d: BloodKitDaemon, path: str, token: str) -> str needs { NativeCrypto, NativeWebRtc, NativeNet } {
+    let .Some(fd) = net_connect_ipv4("127.0.0.1", d.bound_port) else { assert false; return "" }
+    let text = "GET $path HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer $token\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    assert NativeNet.write_all(fd, std.bytes.of_str(text).view_of()) == 1
+    let reply: Option<Vec<u8>> = .None
+    let tries = 0u64
+    while reply.is_none() && tries < 500 {
+        d.step(2)
+        reply = net_read_chunk(fd, 0)
+        tries += 1
+    }
+    NativeNet.close(fd)
+    let .Some(raw) = reply else { assert false; return "" }
+    // An upgrade is followed by binary frames, so keep the status line only.
+    let line = 0u64
+    while line < raw.len() && raw[line] != 13u8 { line += 1 }
+    match body_as_str(raw[..line]) { .Some(s) => "$s ", .None => "" }
+}
+
+priv fn limit_visitor_token() -> str needs { NativeCrypto, NativeNet } {
+    let now_s = NativeNet.now_ms() / 1000
+    let claims = policy_visitor("north", "caller", "lobby")
+    claims.nbf = now_s - 60
+    claims.exp = now_s + 60
+    policy_token(claims)
+}
+
+test "limits: more than 256 open connections do not stop the daemon" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let .Some(d) = policy_daemon() else { assert false; return }
+        let clients: Vec<i32> = [policy_attach(mut d, policy_visitor("north", "guest", "lobby"), .RtcWs)]
+        limit_fill(mut d, .RtcWs, 400)
+        assert policy_status(limit_get(mut d, "/", ""), "200")
+        // The session that was already there is still served too.
+        let mask: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+        assert NativeNet.write_all(clients[0], encode_ws_frame(.Ping, b"hi", true, mask).view_of()) == 1
+        let reply: Option<Vec<u8>> = .None
+        let tries = 0u64
+        while reply.is_none() && tries < 500 {
+            d.step(2)
+            reply = net_read_chunk(clients[0], 0)
+            tries += 1
+        }
+        let .Some(raw) = reply else { assert false; return }
+        let .Some((pong, _)) = decode_ws_frame(raw.view_of()) else { assert false; return }
+        assert pong.opcode == .Pong
+        policy_shutdown(mut d, clients)
+    }
+}
+
+test "limits: silent clients make way for new ones and sessions never do" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let .Some(d) = policy_daemon() else { assert false; return }
+        let clients: Vec<i32> = [policy_attach(mut d, policy_visitor("north", "guest", "lobby"), .RtcWs)]
+        limit_fill(mut d, .HttpReading, MAX_CONNS - MAX_SESSIONS)
+        limit_fill(mut d, .RtcWs, MAX_SESSIONS - 1)
+        assert d.conns.len() == MAX_CONNS
+        d.step(0)
+        assert d.conns.len() == MAX_CONNS - MAX_ACCEPTS
+        assert count_sessions(d.conns) == MAX_SESSIONS
+        // The oldest silent clients went first.
+        assert d.conns[1].phase == .HttpReading && d.conns[1].identity == "$MAX_ACCEPTS"
+        assert policy_status(limit_get(mut d, "/", ""), "200")
+        assert count_sessions(d.conns) == MAX_SESSIONS
+        policy_shutdown(mut d, clients)
+    }
+}
+
+test "limits: a new session is refused with 503 at the limit and accepted below it" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let .Some(d) = policy_daemon() else { assert false; return }
+        let clients: Vec<i32> = [policy_attach(mut d, policy_visitor("north", "guest", "lobby"), .RtcWs)]
+        limit_fill(mut d, .RtcWs, MAX_SESSIONS - 1)
+        let token = limit_visitor_token()
+        assert policy_status(limit_get(mut d, "/rtc", token), "503")
+        assert count_sessions(d.conns) == MAX_SESSIONS
+        d.conns[1].closed = true
+        assert policy_status(limit_get(mut d, "/rtc", token), "101")
+        policy_shutdown(mut d, clients)
+    }
+}
+
+test "limits: one step accepts a burst of clients" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let .Some(d) = policy_daemon() else { assert false; return }
+        let clients: Vec<i32> = []
+        for _ in 0..40 {
+            let .Some(fd) = net_connect_ipv4("127.0.0.1", d.bound_port) else { assert false; return }
+            clients.push(fd)
+        }
+        d.step(2000)
+        // The last few handshakes may still be finishing, but the first ones cannot be.
+        assert d.conns.len() > 20
+        policy_shutdown(mut d, clients)
+    }
+}

@@ -1,0 +1,234 @@
+// Deterministic demonstration worker for loopback tests. No external providers.
+namespace bloodkit_runtime
+
+@derive(std.Eq)
+pub enum DemoJobDecision {
+    Accept { display_name: str, agent_identity: str },
+    Reject { reason: str },
+}
+
+pub struct DemoWorkerConfig {
+    pub tenant_id: str,
+    pub agent_name: str,
+    pub display_name: str,
+    pub engine: str,
+}
+
+pub fn default_demo_config(tenant_id: str) -> DemoWorkerConfig {
+    DemoWorkerConfig {
+        tenant_id: tenant_id.clone(),
+        agent_name: "demo",
+        display_name: "Demo",
+        engine: "v1",
+    }
+}
+
+pub struct DemoTurnReply {
+    pub data_packet: DataPacket,
+    pub audio_frames: Vec<RtpFrame>,
+}
+
+pub struct DemoSession {
+    pub tenant_id: str,
+    pub room_name: str,
+    pub dispatch_id: str,
+    pub agent_identity: str,
+    pub participant_identity: str,
+    pub cancelled_epoch: u64,
+    pub turns_handled: u64,
+    pub actions_handled: u64,
+    pub stale_acks_ignored: u64,
+    pub next_audio_seq: u16,
+    pub next_audio_ts: u32,
+}
+
+pub fn evaluate_demo_job(cfg: DemoWorkerConfig, job: DispatchJob) -> DemoJobDecision {
+    if job.tenant_id != cfg.tenant_id {
+        return .Reject { reason: "tenant_mismatch" }
+    }
+    if job.agent_name != cfg.agent_name {
+        return .Reject { reason: "agent_name_mismatch" }
+    }
+    if job.agent_identity.is_empty() || job.participant_identity.is_empty() {
+        return .Reject { reason: "invalid_metadata" }
+    }
+    if !job.metadata_json.contains(job.agent_identity) || !job.metadata_json.contains(job.participant_identity) {
+        return .Reject { reason: "metadata_identity_mismatch" }
+    }
+    .Accept {
+        display_name: cfg.display_name.clone(),
+        agent_identity: job.agent_identity.clone(),
+    }
+}
+
+pub fn DemoSession.from_job(job: DispatchJob) -> DemoSession {
+    DemoSession {
+        tenant_id: job.tenant_id.clone(),
+        room_name: job.room_name.clone(),
+        dispatch_id: job.dispatch_id.clone(),
+        agent_identity: job.agent_identity.clone(),
+        participant_identity: job.participant_identity.clone(),
+        cancelled_epoch: 0u64,
+        turns_handled: 0u64,
+        actions_handled: 0u64,
+        stale_acks_ignored: 0u64,
+        next_audio_seq: 1u16,
+        next_audio_ts: 960u32,
+    }
+}
+
+pub fn DemoSession.handle_data(mut s: DemoSession, pkt: DataPacket) -> Option<DemoTurnReply> {
+    if pkt.tenant_id != s.tenant_id || pkt.room_name != s.room_name {
+        return .None
+    }
+    if pkt.topic == "concierge.cancel" {
+        if pkt.epoch > s.cancelled_epoch {
+            s.cancelled_epoch = pkt.epoch
+        }
+        return .None
+    }
+    if pkt.epoch > 0 && pkt.epoch <= s.cancelled_epoch {
+        s.stale_acks_ignored += 1
+        return .None
+    }
+
+    if pkt.topic == "concierge.action" {
+        s.actions_handled += 1
+        let ack_json = "{\"ok\":true,\"epoch\":${pkt.epoch},\"agent\":\"${s.agent_identity}\"}"
+        let reply_pkt = DataPacket {
+            tenant_id: s.tenant_id.clone(),
+            room_name: s.room_name.clone(),
+            sender_identity: s.agent_identity.clone(),
+            topic: "concierge.action",
+            payload: std.bytes.of_str(ack_json),
+            reliable: true,
+            epoch: pkt.epoch,
+        }
+        return .Some(DemoTurnReply {
+            data_packet: reply_pkt,
+            audio_frames: [],
+        })
+    }
+
+    if pkt.topic == "concierge.page" {
+        let ack_json = "{\"ok\":true,\"topic\":\"concierge.page\",\"epoch\":${pkt.epoch}}"
+        let reply_pkt = DataPacket {
+            tenant_id: s.tenant_id.clone(),
+            room_name: s.room_name.clone(),
+            sender_identity: s.agent_identity.clone(),
+            topic: "concierge.control",
+            payload: std.bytes.of_str(ack_json),
+            reliable: true,
+            epoch: pkt.epoch,
+        }
+        return .Some(DemoTurnReply {
+            data_packet: reply_pkt,
+            audio_frames: [],
+        })
+    }
+
+    if pkt.topic == "lk.chat" {
+        s.turns_handled += 1
+        let reply_json = "{\"role\":\"assistant\",\"agent\":\"Demo\",\"epoch\":${pkt.epoch},\"text\":\"This is a local demonstration. No external model processed your message.\"}"
+        let reply_pkt = DataPacket {
+            tenant_id: s.tenant_id.clone(),
+            room_name: s.room_name.clone(),
+            sender_identity: s.agent_identity.clone(),
+            topic: "lk.chat",
+            payload: std.bytes.of_str(reply_json),
+            reliable: true,
+            epoch: pkt.epoch,
+        }
+        // Emit two synthetic 20 ms Opus silence frames for deterministic voice reply verification.
+        let frames: Vec<RtpFrame> = []
+        let i = 0u64
+        while i < 2 {
+            frames.push(RtpFrame {
+                payload_type: opus_payload_type(),
+                sequence_number: s.next_audio_seq,
+                timestamp: s.next_audio_ts,
+                ssrc: 0x4B4F5241u32,
+                marker: i == 0,
+                codec: .Opus,
+                payload: [0xf8u8, 0xffu8, 0xfeu8],
+                playout_delay_min_ms: .Some(20u16),
+                playout_delay_max_ms: .Some(200u16),
+            })
+            s.next_audio_seq = ((s.next_audio_seq.to_u64() + 1) % 65536).to_u16()
+            s.next_audio_ts = ((s.next_audio_ts.to_u64() + 960) % 4294967296).to_u32()
+            i += 1
+        }
+        return .Some(DemoTurnReply {
+            data_packet: reply_pkt,
+            audio_frames: frames,
+        })
+    }
+
+    .None
+}
+
+// Claim the next pending Demo dispatch for this tenant, validate metadata, accept/reject,
+// and join the isolated room with an agent-scoped HS256 token.
+pub fn poll_and_attach_demo_worker(
+    cfg: DemoWorkerConfig,
+    tenant: TenantConfig,
+    mut rooms: RoomStore,
+    mut dispatches: DispatchRegistry,
+    mut forwarder: ForwarderRegistry,
+    now_ms: u64,
+) -> Option<DemoSession> needs { NativeCrypto } {
+    let .Some(job) = dispatches.claim_pending_job(cfg.tenant_id, cfg.agent_name) else {
+        return .None
+    }
+    match evaluate_demo_job(cfg, job) {
+        .Reject { reason: _ } => {
+            let _ = dispatches.reject_job(job.tenant_id, job.dispatch_id)
+            .None
+        },
+        .Accept { display_name, agent_identity } => {
+            let now_s = now_ms / 1000
+            let claims = AuthClaims {
+                tenant_id: tenant.tenant_id.clone(),
+                api_key: tenant.api_key.clone(),
+                identity: agent_identity.clone(),
+                name: display_name,
+                exp: now_s + 120,
+                nbf: now_s,
+                grant: VideoGrant {
+                    room_join: true,
+                    room_create: false,
+                    room_list: false,
+                    room_admin: false,
+                    room: job.room_name.clone(),
+                    can_publish: true,
+                    can_subscribe: true,
+                    can_publish_data: true,
+                    can_update_own_metadata: true,
+                },
+                voice_attr: .Some("on"),
+            }
+            let .Some(jwt) = sign_hs256_jwt(tenant, claims) else {
+                let _ = dispatches.reject_job(job.tenant_id, job.dispatch_id)
+                return .None
+            }
+            let reg = TenantRegistry.new()
+            let _ = reg.register(tenant)
+            let .Some(verified) = verify_hs256_jwt(reg, jwt, now_s) else {
+                let _ = dispatches.reject_job(job.tenant_id, job.dispatch_id)
+                return .None
+            }
+            if !rooms.join_participant(verified, job.room_name, .Agent, .Opus, now_ms) {
+                let _ = dispatches.reject_job(job.tenant_id, job.dispatch_id)
+                return .None
+            }
+            let _ = dispatches.accept_job(job.tenant_id, job.dispatch_id)
+            forwarder.subscribe(job.tenant_id, job.room_name, SubscriberTrack {
+                subscriber_id: agent_identity,
+                codec: .Opus,
+                playout_ext_id: default_playout_ext_id(),
+                out_seq: 0u16,
+            })
+            .Some(DemoSession.from_job(job))
+        },
+    }
+}

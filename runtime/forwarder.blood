@@ -1,0 +1,423 @@
+// Audio SFU media forwarder over the BloodKit ABI 2 packet modules.
+// Publisher sequence numbers and timestamps are preserved, so receivers still
+// see the gaps that recovery could not fill.
+namespace bloodkit_runtime
+
+@derive(std.Eq)
+pub struct ForwarderStats {
+    pub red_primary_ops: u64 = 0,
+    pub red_extract_ops: u64 = 0,
+    pub red_recovered_blocks: u64 = 0,
+    pub red_history_ops: u64 = 0,
+    pub red_encode_ops: u64 = 0,
+    pub playout_delay_ops: u64 = 0,
+    pub seq_observe_ops: u64 = 0,
+    pub forwarded_packets: u64 = 0,
+    // Ingress packets rejected: empty, malformed, duplicate, too old or ambiguous.
+    pub dropped_packets: u64 = 0,
+    // Converted Opus frames withheld because they would move the stream backwards.
+    pub inversions_dropped: u64 = 0,
+}
+
+pub fn ForwarderStats.plus(a: ForwarderStats, b: ForwarderStats) -> ForwarderStats {
+    ForwarderStats {
+        red_primary_ops: a.red_primary_ops + b.red_primary_ops,
+        red_extract_ops: a.red_extract_ops + b.red_extract_ops,
+        red_recovered_blocks: a.red_recovered_blocks + b.red_recovered_blocks,
+        red_history_ops: a.red_history_ops + b.red_history_ops,
+        red_encode_ops: a.red_encode_ops + b.red_encode_ops,
+        playout_delay_ops: a.playout_delay_ops + b.playout_delay_ops,
+        seq_observe_ops: a.seq_observe_ops + b.seq_observe_ops,
+        forwarded_packets: a.forwarded_packets + b.forwarded_packets,
+        dropped_packets: a.dropped_packets + b.dropped_packets,
+        inversions_dropped: a.inversions_dropped + b.inversions_dropped,
+    }
+}
+
+pub struct SubscriberTrack {
+    pub subscriber_id: str,
+    pub codec: AudioCodec,
+    // Negotiated playout-delay extmap id, 0 when not negotiated.
+    pub playout_ext_id: u8,
+    // Sequence number of the last packet delivered to this subscriber.
+    pub out_seq: u16,
+}
+
+pub struct DeliveredPacket {
+    pub subscriber_id: str,
+    pub frame: RtpFrame,
+}
+
+priv struct OpusPrimary {
+    seq: u16,
+    timestamp: u32,
+    payload: Vec<u8>,
+}
+
+@derive(Copy)
+priv struct SentMark {
+    seq: u16,
+    timestamp: u32,
+}
+
+priv struct PublisherTrack {
+    sender_id: str,
+    ssrc: u32,
+    red_history: bloodkit.RedHistory,
+    window: bloodkit.Window,
+    // The last two Opus packets, for RED redundancy.
+    opus_history: Vec<OpusPrimary>,
+    // Newest Opus frame emitted for Opus subscribers.
+    newest: Option<SentMark>,
+}
+
+// One room of one tenant. Media cannot leave it: it only knows its own tracks.
+pub struct RoomForwarder {
+    pub tenant_id: str,
+    pub room_name: str,
+    priv subscribers: Vec<SubscriberTrack>,
+    priv publishers: Vec<PublisherTrack>,
+    priv counters: ForwarderStats,
+}
+
+pub fn RoomForwarder.new(tenant_id: str, room_name: str) -> RoomForwarder {
+    RoomForwarder {
+        tenant_id: tenant_id.clone(),
+        room_name: room_name.clone(),
+        subscribers: [],
+        publishers: [],
+        counters: ForwarderStats {},
+    }
+}
+
+pub fn RoomForwarder.stats(f: RoomForwarder) -> ForwarderStats { f.counters.clone() }
+
+// Add a subscriber, replacing any earlier track with the same id.
+pub fn RoomForwarder.subscribe(mut f: RoomForwarder, move track: SubscriberTrack) {
+    if f.subscribers.find_index({ s => s.subscriber_id == track.subscriber_id }) is .Some(at) {
+        f.subscribers[at] = track
+    } else {
+        f.subscribers.push(track)
+    }
+}
+
+pub fn RoomForwarder.subscriber(f: RoomForwarder, subscriber_id: str) -> Option<view SubscriberTrack> {
+    let .Some(at) = f.subscribers.find_index({ s => s.subscriber_id == subscriber_id }) else {
+        return .None
+    }
+    f.subscribers.get_view(at)
+}
+
+// Forget a participant's subscription and publisher state.
+pub fn RoomForwarder.remove_participant(mut f: RoomForwarder, participant_id: str) {
+    f.subscribers.retain { s => s.subscriber_id != participant_id }
+    f.publishers.retain { p => p.sender_id != participant_id }
+}
+
+// Fan one ingress packet out to every other subscriber in this room, in the
+// codec each one negotiated.
+pub fn RoomForwarder.forward_rtp(mut f: RoomForwarder, sender_id: str, pkt: RtpFrame) -> Vec<DeliveredPacket> {
+    let out: Vec<DeliveredPacket> = []
+    if pkt.payload.is_empty() {
+        f.counters.dropped_packets += 1
+        return out
+    }
+    let slot = f.publisher_slot(sender_id, pkt.ssrc)
+    // Observe on a copy: a rejected packet must not count as received.
+    let window = f.publishers[slot].window
+    let arrival = window.observe(pkt.sequence_number)
+    f.counters.seq_observe_ops += 1
+    match arrival {
+        .First | .Advance | .Repair => {},
+        .Duplicate | .Old | .Ambiguous => {
+            f.counters.dropped_packets += 1
+            return out
+        },
+    }
+
+    let wants_opus = f.subscribers.find_index { s => s.codec == .Opus && s.subscriber_id != sender_id } is .Some(_)
+    let wants_red = f.subscribers.find_index { s => s.codec == .Red && s.subscriber_id != sender_id } is .Some(_)
+    let opus: Vec<RtpFrame> = []
+    let red: Vec<RtpFrame> = []
+    match pkt.codec {
+        .Red => {
+            if !f.unpack_red(slot, pkt, wants_opus, mut opus) {
+                f.counters.dropped_packets += 1
+                return out
+            }
+            if wants_red { red.push(pkt.clone()) }
+        },
+        .Opus => {
+            if wants_opus { opus.push(pkt.clone()) }
+            if wants_red { red.push(f.pack_red(slot, pkt)) }
+            f.remember_opus(slot, pkt)
+        },
+    }
+    f.publishers[slot].window = window
+
+    for at in 0..f.subscribers.len() {
+        if f.subscribers[at].subscriber_id != sender_id {
+            match f.subscribers[at].codec {
+                .Opus => { f.deliver(at, opus, mut out) },
+                .Red => { f.deliver(at, red, mut out) },
+            }
+        }
+    }
+    out
+}
+
+priv fn new_publisher(sender_id: str, ssrc: u32) -> PublisherTrack {
+    PublisherTrack {
+        sender_id: sender_id.clone(),
+        ssrc: ssrc,
+        red_history: bloodkit.new_red_history(),
+        window: bloodkit.new_window(),
+        opus_history: [],
+        newest: .None,
+    }
+}
+
+// Index of the sender's track. A new SSRC is a new stream, so state restarts.
+priv fn RoomForwarder.publisher_slot(mut f: RoomForwarder, sender_id: str, ssrc: u32) -> u64 {
+    if f.publishers.find_index({ p => p.sender_id == sender_id }) is .Some(at) {
+        if f.publishers[at].ssrc != ssrc { f.publishers[at] = new_publisher(sender_id, ssrc) }
+        return at
+    }
+    f.publishers.push(new_publisher(sender_id, ssrc))
+    f.publishers.len() - 1
+}
+
+// Split a RED packet into the Opus frames not yet emitted, oldest first.
+// Returns false on a malformed payload, leaving the receive history untouched.
+priv fn RoomForwarder.unpack_red(
+    mut f: RoomForwarder, slot: u64, pkt: RtpFrame, wanted: bool, mut out: Vec<RtpFrame>,
+) -> bool {
+    let history = f.publishers[slot].red_history
+    let recover_bits = history.step(pkt.sequence_number, 8)
+    f.counters.red_history_ops += 1
+
+    let empty = bloodkit.RedBlock {
+        payload_type: 0, is_primary: 0, seq_delta: 0, ts_offset: 0, data_offset: 0, data_len: 0,
+    }
+    // Up to eight recovered blocks and the primary.
+    let blocks: [bloodkit.RedBlock; 9] = [empty, empty, empty, empty, empty, empty, empty, empty, empty]
+    let count = 1u64
+    if recover_bits == 0 {
+        f.counters.red_primary_ops += 1
+        match bloodkit.parse_primary(pkt.payload) {
+            .Ok(primary) => {
+                blocks[0] = bloodkit.RedBlock {
+                    payload_type: primary.payload_type,
+                    is_primary: 1,
+                    seq_delta: 0,
+                    ts_offset: 0,
+                    data_offset: primary.start.to_u32(),
+                    data_len: (pkt.payload.len() - primary.start).to_u32(),
+                }
+            },
+            .Err(_) => { return false },
+        }
+    } else {
+        f.counters.red_extract_ops += 1
+        match bloodkit.extract_blocks(pkt.payload, recover_bits, mut blocks) {
+            .Ok(n) => { count = n.to_u64() },
+            .Err(_) => { return false },
+        }
+    }
+    f.publishers[slot].red_history = history
+    if !wanted { return true }
+
+    for i in 0..count {
+        let block = blocks[i]
+        if block.payload_type == opus_payload_type() && block.data_len > 0 {
+            let seq = ((65536u64 + pkt.sequence_number.to_u64() - block.seq_delta.to_u64()) % 65536).to_u16()
+            let ts = ((4294967296u64 + pkt.timestamp.to_u64() - block.ts_offset.to_u64()) % 4294967296).to_u32()
+            // Compares serial numbers only, so short payloads are safe.
+            let stale = false
+            let inverted = false
+            if f.publishers[slot].newest is .Some(mark) {
+                stale = !seq_newer(seq, mark.seq)
+                inverted = !stale && timestamp_older(ts, mark.timestamp)
+            }
+            // A stale redundant block is expected repetition, not an inversion.
+            if inverted || (stale && block.is_primary == 1) {
+                f.counters.inversions_dropped += 1
+            } else if !stale {
+                f.publishers[slot].newest = .Some(SentMark { seq: seq, timestamp: ts })
+                if block.is_primary == 0 { f.counters.red_recovered_blocks += 1 }
+                let from = block.data_offset.to_u64()
+                out.push(RtpFrame {
+                    payload_type: opus_payload_type(),
+                    sequence_number: seq,
+                    timestamp: ts,
+                    ssrc: pkt.ssrc,
+                    marker: block.is_primary == 1 && pkt.marker,
+                    codec: .Opus,
+                    payload: pkt.payload[from..from + block.data_len.to_u64()].to_vec(),
+                    playout_delay_min_ms: pkt.playout_delay_min_ms,
+                    playout_delay_max_ms: pkt.playout_delay_max_ms,
+                })
+            }
+        }
+    }
+    true
+}
+
+// Wrap an Opus packet in RED with up to two predecessors. Receivers infer a
+// block's sequence from its position, so only an unbroken run is usable.
+priv fn RoomForwarder.pack_red(mut f: RoomForwarder, slot: u64, pkt: RtpFrame) -> RtpFrame {
+    let headers: Vec<[u8; 4]> = []
+    let sources: Vec<u64> = []
+    for delta in 1u64..=2 {
+        let wanted = ((65536u64 + pkt.sequence_number.to_u64() - delta) % 65536).to_u16()
+        let .Some(at) = f.publishers[slot].opus_history.find_index({ p => p.seq == wanted }) else { break }
+        let then = f.publishers[slot].opus_history[at].timestamp
+        let offset = (4294967296u64 + pkt.timestamp.to_u64() - then.to_u64()) % 4294967296
+        let size = f.publishers[slot].opus_history[at].payload.len()
+        // Check before narrowing: conversions wrap.
+        if offset > 16383 || size > 1023 { break }
+        f.counters.red_encode_ops += 1
+        let .Some(header) = bloodkit.red_header(opus_payload_type(), offset.to_u16(), size.to_u16()) else {
+            break
+        }
+        headers.push(header)
+        sources.push(at)
+    }
+
+    let payload = std.bytes.Bytes.new()
+    let count = headers.len()
+    for i in 0..count {
+        payload.push_bytes(headers[count - 1 - i])
+    }
+    payload.push_byte(opus_payload_type())
+    for i in 0..count {
+        payload.push_bytes(f.publishers[slot].opus_history[sources[count - 1 - i]].payload)
+    }
+    payload.push_bytes(pkt.payload)
+    RtpFrame {
+        payload_type: red_payload_type(),
+        sequence_number: pkt.sequence_number,
+        timestamp: pkt.timestamp,
+        ssrc: pkt.ssrc,
+        marker: pkt.marker,
+        codec: .Red,
+        payload: payload.into_vec(),
+        playout_delay_min_ms: pkt.playout_delay_min_ms,
+        playout_delay_max_ms: pkt.playout_delay_max_ms,
+    }
+}
+
+priv fn RoomForwarder.remember_opus(mut f: RoomForwarder, slot: u64, pkt: RtpFrame) {
+    let newer = true
+    if f.publishers[slot].newest is .Some(mark) {
+        newer = seq_newer(pkt.sequence_number, mark.seq)
+    }
+    if newer {
+        f.publishers[slot].newest = .Some(SentMark { seq: pkt.sequence_number, timestamp: pkt.timestamp })
+    }
+    f.publishers[slot].opus_history.push(OpusPrimary {
+        seq: pkt.sequence_number,
+        timestamp: pkt.timestamp,
+        payload: pkt.payload.clone(),
+    })
+    if f.publishers[slot].opus_history.len() > 2 {
+        let _oldest = f.publishers[slot].opus_history.try_remove(0)
+    }
+}
+
+// Every delivered frame is safe to marshal with the subscriber's extension id.
+priv fn RoomForwarder.deliver(mut f: RoomForwarder, at: u64, frames: [RtpFrame], mut out: Vec<DeliveredPacket>) {
+    for source in frames {
+        let frame = source.clone()
+        frame.playout_delay_min_ms = .None
+        frame.playout_delay_max_ms = .None
+        let ext_id = f.subscribers[at].playout_ext_id
+        if ext_id >= 1 && ext_id <= 14 {
+            match (source.playout_delay_min_ms, source.playout_delay_max_ms) {
+                (.Some(low), .Some(high)) => {
+                    let delay = bloodkit.clamped_delay(low, high)
+                    frame.playout_delay_min_ms = .Some(delay.min_ms)
+                    frame.playout_delay_max_ms = .Some(delay.max_ms)
+                    f.counters.playout_delay_ops += 1
+                },
+                _ => {},
+            }
+        }
+        f.subscribers[at].out_seq = frame.sequence_number
+        f.counters.forwarded_packets += 1
+        out.push(DeliveredPacket { subscriber_id: f.subscribers[at].subscriber_id.clone(), frame: frame })
+    }
+}
+
+priv fn seq_newer(seq: u16, than: u16) -> bool {
+    let ahead = (65536u64 + seq.to_u64() - than.to_u64()) % 65536
+    ahead != 0 && ahead < 32768
+}
+
+priv fn timestamp_older(ts: u32, than: u32) -> bool {
+    (4294967296u64 + ts.to_u64() - than.to_u64()) % 4294967296 >= 2147483648
+}
+
+// All rooms of all tenants. A room is addressed by both parts of its key.
+pub struct ForwarderRegistry {
+    priv rooms: Vec<RoomForwarder>,
+    // Counters of removed rooms, so totals never go backwards.
+    priv retired: ForwarderStats,
+}
+
+pub fn ForwarderRegistry.new() -> ForwarderRegistry {
+    ForwarderRegistry { rooms: [], retired: ForwarderStats {} }
+}
+
+priv fn ForwarderRegistry.index(r: ForwarderRegistry, tenant_id: str, room_name: str) -> Option<u64> {
+    r.rooms.find_index { room => room.tenant_id == tenant_id && room.room_name == room_name }
+}
+
+pub fn ForwarderRegistry.room(r: ForwarderRegistry, tenant_id: str, room_name: str) -> Option<view RoomForwarder> {
+    let .Some(at) = r.index(tenant_id, room_name) else { return .None }
+    r.rooms.get_view(at)
+}
+
+// Subscribe a track, creating the room on first use.
+pub fn ForwarderRegistry.subscribe(
+    mut r: ForwarderRegistry, tenant_id: str, room_name: str, move track: SubscriberTrack,
+) {
+    if r.index(tenant_id, room_name) is .Some(at) {
+        r.rooms[at].subscribe(move track)
+    } else {
+        let room = RoomForwarder.new(tenant_id, room_name)
+        room.subscribe(move track)
+        r.rooms.push(room)
+    }
+}
+
+// Media for a room that does not exist goes nowhere and creates nothing.
+pub fn ForwarderRegistry.forward_rtp(
+    mut r: ForwarderRegistry, tenant_id: str, room_name: str, sender_id: str, pkt: RtpFrame,
+) -> Vec<DeliveredPacket> {
+    let .Some(at) = r.index(tenant_id, room_name) else { return [] }
+    r.rooms[at].forward_rtp(sender_id, pkt)
+}
+
+pub fn ForwarderRegistry.remove_participant(
+    mut r: ForwarderRegistry, tenant_id: str, room_name: str, participant_id: str,
+) {
+    if r.index(tenant_id, room_name) is .Some(at) {
+        r.rooms[at].remove_participant(participant_id)
+    }
+}
+
+pub fn ForwarderRegistry.remove_room(mut r: ForwarderRegistry, tenant_id: str, room_name: str) {
+    if r.index(tenant_id, room_name) is .Some(at) {
+        r.retired = r.retired.plus(r.rooms[at].stats())
+        r.rooms.retain { room => room.tenant_id != tenant_id || room.room_name != room_name }
+    }
+}
+
+pub fn ForwarderRegistry.stats(r: ForwarderRegistry) -> ForwarderStats {
+    let total = r.retired.clone()
+    for room in r.rooms {
+        total = total.plus(room.stats())
+    }
+    total
+}

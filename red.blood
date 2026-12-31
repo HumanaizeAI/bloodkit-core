@@ -1,0 +1,227 @@
+// Copyright 2023 LiveKit, Inc. Apache-2.0. Ported and modified by Humanaize.
+// RFC 2198 header, recovery and receive-history logic from pkg/sfu/{redreceiver,redprimaryreceiver}.go.
+namespace bloodkit
+
+@derive(Copy)
+pub struct RedPrimary {
+    pub payload_type: u8,
+    pub start: u64,
+    pub redundant_blocks: u64,
+}
+
+@derive(Copy)
+pub enum RedError {
+    IncompleteHeader,
+    IncompleteBlock,
+}
+
+@derive(Copy)
+pub enum RedExtractError {
+    IncompleteHeader,
+    IncompleteBlock,
+    OutputTooSmall,
+}
+
+@repr(C) @derive(Copy)
+pub struct RedBlock {
+    pub payload_type: u8,
+    pub is_primary: u8,
+    pub seq_delta: u16,
+    pub ts_offset: u32,
+    pub data_offset: u32,
+    pub data_len: u32,
+}
+
+@repr(C) @derive(Copy)
+pub struct RedHistory {
+    pub last_seq: u16,
+    pub pkt_history: u8,
+    pub initialized: u8,
+}
+
+pub fn new_red_history() -> RedHistory {
+    RedHistory { last_seq: 0, pkt_history: 0, initialized: 0 }
+}
+
+// Track upstream RTP arrival history [last_seq-8, last_seq-1] and return the
+// RFC 2198 recovery bitmask for up to max_red redundant blocks.
+pub fn RedHistory.step(mut h: RedHistory, seq: u16, max_red: u8) -> u8 {
+    let need_recover = false
+    if h.initialized == 0 {
+        h.last_seq = seq
+        h.pkt_history = 0
+        h.initialized = 1
+    } else {
+        let diff = (65536u64 + seq.to_u64() - h.last_seq.to_u64()) % 65536
+        if diff == 0 {
+            need_recover = false
+        } else if diff > 32768 {
+            let back = 65535u64 - diff
+            if back < 8 {
+                h.pkt_history = (h.pkt_history.to_u64() | (1u64 << back)).to_u8()
+                need_recover = true
+            }
+        } else if diff > 8 {
+            h.last_seq = seq
+            h.pkt_history = 0
+            need_recover = true
+        } else {
+            h.last_seq = seq
+            let shifted = ((h.pkt_history.to_u64() << diff) | (1u64 << (diff - 1))) & 255
+            h.pkt_history = shifted.to_u8()
+            need_recover = true
+        }
+    }
+
+    let recover_bits = 0u64
+    if need_recover {
+        let bit_index = (65536u64 + h.last_seq.to_u64() - seq.to_u64()) % 65536
+        let limit = std.num.min(max_red.to_u64(), 8u64)
+        let i = 0u64
+        while i < limit {
+            if bit_index > 7 { break }
+            if (h.pkt_history.to_u64() & (1u64 << bit_index)) == 0 {
+                recover_bits = recover_bits | (1u64 << i)
+            }
+            bit_index += 1
+            i += 1
+        }
+    }
+    recover_bits.to_u8()
+}
+
+// Parse primary payload offset and distinguish incomplete headers from short blocks.
+pub fn parse_primary(raw: [u8]) -> Result<RedPrimary, RedError> {
+    let i = 0u64
+    let size = 0u64
+    while i < raw.len() {
+        if raw[i] < 128 {
+            if size > raw.len() - i - 1 { return .Err(.IncompleteBlock) }
+            return .Ok(RedPrimary {
+                payload_type: raw[i], start: i + 1 + size, redundant_blocks: i / 4,
+            })
+        }
+        if raw.len() - i < 4 { return .Err(.IncompleteHeader) }
+        size += (raw[i + 2].to_u64() % 4) * 256 + raw[i + 3].to_u64()
+        i += 4
+    }
+    .Err(.IncompleteHeader)
+}
+
+// Find the primary payload without allocating or copying audio.
+pub fn find_primary(raw: [u8]) -> Option<RedPrimary> {
+    match parse_primary(raw) {
+        .Ok(p) => .Some(p),
+        .Err(_) => .None,
+    }
+}
+
+// Extract selected redundant blocks (per recover_bits) and the primary block
+// into caller-owned descriptors without allocating or copying audio payloads.
+pub fn extract_blocks(raw: [u8], recover_bits: u8, mut out: [RedBlock]) -> Result<u32, RedExtractError> {
+    let primary = match parse_primary(raw) {
+        .Ok(p) => p,
+        .Err(.IncompleteHeader) => { return .Err(.IncompleteHeader) },
+        .Err(.IncompleteBlock) => { return .Err(.IncompleteBlock) },
+    }
+    let total_red = primary.redundant_blocks
+    let data_pos = total_red * 4 + 1
+    let written = 0u64
+    let i = 0u64
+    while i < total_red {
+        let hdr = i * 4
+        let pt = raw[hdr] & 127
+        let ts_offset = raw[hdr + 1].to_u64() * 64 + (raw[hdr + 2].to_u64() / 4)
+        let block_len = (raw[hdr + 2].to_u64() % 4) * 256 + raw[hdr + 3].to_u64()
+        let recover_index = total_red - i
+        if recover_index >= 1 && recover_index <= 8 {
+            if (recover_bits.to_u64() & (1u64 << (recover_index - 1))) != 0 {
+                if written >= out.len() { return .Err(.OutputTooSmall) }
+                out[written] = RedBlock {
+                    payload_type: pt,
+                    is_primary: 0,
+                    seq_delta: recover_index.to_u16(),
+                    ts_offset: ts_offset.to_u32(),
+                    data_offset: data_pos.to_u32(),
+                    data_len: block_len.to_u32(),
+                }
+                written += 1
+            }
+        }
+        data_pos += block_len
+        i += 1
+    }
+    if written >= out.len() { return .Err(.OutputTooSmall) }
+    out[written] = RedBlock {
+        payload_type: primary.payload_type,
+        is_primary: 1,
+        seq_delta: 0,
+        ts_offset: 0,
+        data_offset: data_pos.to_u32(),
+        data_len: (raw.len() - data_pos).to_u32(),
+    }
+    .Ok((written + 1).to_u32())
+}
+
+// Pack one 4-byte RFC 2198 redundant header block. Reject unrepresentable fields.
+pub fn red_header(payload_type: u8, offset: u16, length: u16) -> Option<[u8; 4]> {
+    if payload_type > 127 || offset > 16383 || length > 1023 { return .None }
+    .Some([
+        (128 + payload_type.to_u64()).to_u8(),
+        (offset / 64).to_u8(),
+        (offset % 64 * 4 + length / 256).to_u8(),
+        length.to_u8(),
+    ])
+}
+
+// Opus payload type 111 as negotiated in LiveKit. Reject unrepresentable sizes.
+pub fn opus_red_header(offset: u16, length: u16) -> Option<[u8; 4]> {
+    red_header(111, offset, length)
+}
+
+test "RED requires a complete header and sufficient payload" {
+    assert find_primary(b"") is .None
+    assert parse_primary(b"") is .Err(.IncompleteHeader)
+    let bad: [u8; 5] = [239, 15, 0, 1, 111]
+    for n in 0..5u64 {
+        assert parse_primary(bad[..n]) is .Err(.IncompleteHeader)
+    }
+    assert parse_primary(bad) is .Err(.IncompleteBlock)
+    assert red_header(128, 0, 0) is .None
+    assert opus_red_header(16384, 0) is .None
+    assert opus_red_header(0, 1024) is .None
+}
+
+test "RED primary and redundant recovery descriptors" {
+    let .Some(h) = opus_red_header(960, 2) else { assert false; return }
+    assert h[0] == 239 && h[1] == 15 && h[2] == 0 && h[3] == 2
+    let raw: [u8; 13] = [239, 30, 0, 1, 239, 15, 0, 2, 111, 5, 6, 7, 8]
+    let .Some(p) = find_primary(raw) else { assert false; return }
+    assert p.payload_type == 111 && p.redundant_blocks == 2
+    assert p.start == 12 && raw[p.start] == 8
+
+    let empty = RedBlock { payload_type: 0, is_primary: 0, seq_delta: 0, ts_offset: 0, data_offset: 0, data_len: 0 }
+    let out: [RedBlock; 3] = [empty, empty, empty]
+    let .Ok(n0) = extract_blocks(raw, 0, mut out) else { assert false; return }
+    assert n0 == 1 && out[0].is_primary == 1 && out[0].data_offset == 12 && out[0].data_len == 1
+
+    let .Ok(n3) = extract_blocks(raw, 3, mut out) else { assert false; return }
+    assert n3 == 3
+    assert out[0].is_primary == 0 && out[0].seq_delta == 2 && out[0].ts_offset == 1920 && out[0].data_offset == 9 && out[0].data_len == 1
+    assert out[1].is_primary == 0 && out[1].seq_delta == 1 && out[1].ts_offset == 960 && out[1].data_offset == 10 && out[1].data_len == 2
+    assert out[2].is_primary == 1 && out[2].seq_delta == 0 && out[2].data_offset == 12 && out[2].data_len == 1
+
+    let small: [RedBlock; 2] = [empty, empty]
+    assert extract_blocks(raw, 3, mut small) is .Err(.OutputTooSmall)
+}
+
+test "RED history step tracks loss, rollover, duplicates and long jumps" {
+    let h = new_red_history()
+    assert h.step(65534, 2) == 0
+    assert h.step(65534, 2) == 0
+    assert h.step(65535, 2) == 2
+    assert h.step(0, 2) == 0
+    assert h.step(3, 2) == 3
+    assert h.step(1, 2) == 0
+    assert h.step(20, 2) == 3
+}

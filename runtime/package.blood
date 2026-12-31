@@ -1,0 +1,33 @@
+Package {
+    name: "bloodkit_runtime"
+    version: "0.1.0"
+    entry: "bloodkit_runtime.main"
+    deps: [
+        Dep { name: "bloodkit", source: .Path { path: ".." }, allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "bk_hmac_sha256",
+            "bk_sha256",
+            "bk_sha1",
+            "bk_random_bytes",
+            "bk_const_time_eq",
+            "bk_base64_encode",
+            "bk_webrtc_*",
+            "bk_net_*",
+        ]
+        common: Link {
+            c_sources: ["c/bk_crypto.c", "c/bk_webrtc.c", "c/bk_net.c"]
+            include_dirs: ["c"]
+        }
+        macos: Link {
+            c_flags: ["-I/opt/homebrew/include"]
+            libs: ["ssl", "crypto", "srtp2", "juice", "usrsctp"]
+            ld_flags: ["-L/opt/homebrew/lib", "-pthread"]
+        }
+        linux: Link {
+            libs: ["ssl", "crypto", "srtp2", "juice", "usrsctp"]
+            ld_flags: ["-L/usr/local/lib", "-pthread"]
+        }
+    }
+}

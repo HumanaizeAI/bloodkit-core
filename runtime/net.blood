@@ -1,0 +1,47 @@
+// POSIX TCP listener, non-blocking poll/read, private-config check, and wall-clock native bindings.
+namespace bloodkit_runtime
+
+pub shareable extern service NativeNet {
+    fn listen(host: [u8], port: u16, mut bound_port: u16) -> i32 = "bk_net_listen"
+    fn accept(listen_fd: i32, timeout_ms: i32) -> i32 = "bk_net_accept"
+    fn connect(host: [u8], port: u16) -> i32 = "bk_net_connect"
+    fn read(fd: i32, mut buf: [u8], timeout_ms: i32) -> i32 = "bk_net_read"
+    fn raise_fd_limit(want: u32) -> i32 = "bk_net_raise_fd_limit"
+    fn set_nonblock(fd: i32) -> i32 = "bk_net_set_nonblock"
+    fn try_read(fd: i32, mut buf: [u8]) -> i32 = "bk_net_try_read"
+    fn poll_fds(fds: [i32], interest: [u8], timeout_ms: i32, mut ready: [u8]) -> i32 = "bk_net_poll_fds"
+    fn try_write(fd: i32, buf: [u8]) -> i32 = "bk_net_try_write"
+    fn write_all(fd: i32, buf: [u8]) -> i32 = "bk_net_write_all"
+    fn close(fd: i32) = "bk_net_close"
+    fn file_is_private(path: [u8]) -> i32 = "bk_net_file_is_private"
+    fn now_ms() -> u64 = "bk_net_now_ms"
+}
+
+pub fn net_listen_ipv4(host: str, port: u16) -> Option<(i32, u16)> needs { NativeNet } {
+    let h = std.bytes.of_str(host)
+    let bound: u16 = 0
+    let fd = NativeNet.listen(h.view_of(), port, mut bound)
+    if fd < 0 { return .None }
+    .Some((fd, bound))
+}
+
+pub fn net_connect_ipv4(host: str, port: u16) -> Option<i32> needs { NativeNet } {
+    let h = std.bytes.of_str(host)
+    let fd = NativeNet.connect(h.view_of(), port)
+    if fd < 0 { return .None }
+    .Some(fd)
+}
+
+priv fn net_read_chunk(fd: i32, timeout_ms: i32) -> Option<Vec<u8>> needs { NativeNet } {
+    let buf: [u8; 8192] = [0u8; 8192]
+    let n = NativeNet.read(fd, mut buf, timeout_ms)
+    if n <= 0 { return .None }
+    let out = std.bytes.Bytes.with_capacity(n.to_u64())
+    out.push_bytes(buf[..n.to_u64()])
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+pub fn net_is_private_config(path: str) -> bool needs { NativeNet } {
+    let p = std.bytes.of_str(path)
+    NativeNet.file_is_private(p.view_of()) == 1
+}

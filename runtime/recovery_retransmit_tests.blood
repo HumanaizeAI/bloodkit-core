@@ -1,0 +1,329 @@
+// Deterministic offline tests for worker disconnect offer recovery, stale track
+// binding cleanup, and per-track RtpRetransmitBuffer NACK wiring.
+namespace bloodkit_runtime
+
+priv fn rr_test_tenant() -> TenantConfig {
+    TenantConfig {
+        tenant_id: "rec",
+        api_key: "rec-key",
+        api_secret: "rec-test-secret-must-be-at-least-32-bytes-long",
+        agent_name: "demo-frontdesk-preview",
+        max_rooms: 8,
+    }
+}
+
+priv fn rr_test_host() -> Option<BloodKitHost> {
+    let t = rr_test_tenant()
+    BloodKitHost.from_config(HostConfigJson {
+        bind_host: "127.0.0.1",
+        http_port: 0u16,
+        metrics_user: "monitor",
+        metrics_pass: "rec-metrics-pass",
+        node_ip: "127.0.0.1",
+        tenants: [HostTenantJson {
+            tenant_id: t.tenant_id,
+            api_key: t.api_key,
+            api_secret: t.api_secret,
+            agent_name: t.agent_name,
+            max_rooms: t.max_rooms,
+        }],
+    })
+}
+
+priv fn rr_test_daemon() -> Option<BloodKitDaemon> needs { NativeNet } {
+    let .Some(host) = rr_test_host() else { return .None }
+    let .Some((listen_fd, port)) = net_listen_ipv4("127.0.0.1", 0u16) else { return .None }
+    .Some(BloodKitDaemon.new(host, listen_fd, port))
+}
+
+priv fn rr_attach_conn(mut d: BloodKitDaemon, claims: AuthClaims, phase: ConnPhase) -> i32 needs { NativeCrypto, NativeWebRtc, NativeNet } {
+    let idx = d.conns.len()
+    let .Some(client) = net_connect_ipv4("127.0.0.1", d.bound_port) else { return -1 }
+    d.step(2000)
+    assert d.conns.len() == idx + 1
+    d.conns[idx].phase = phase
+    d.conns[idx].claims = .Some(claims.clone())
+    d.conns[idx].participant_sid = "PA_rr_$idx"
+    d.conns[idx].tenant_id = claims.tenant_id.clone()
+    d.conns[idx].room_name = claims.grant.room.clone()
+    d.conns[idx].identity = claims.identity.clone()
+    d.conns[idx].proto_mode = phase == .RtcWs
+    d.conns[idx].agent_registered = phase == .AgentWs
+    d.conns[idx].agent_name = "demo-frontdesk-preview"
+    client
+}
+
+priv fn rr_worker_claims(identity: str) -> AuthClaims {
+    let now_s = 1_700_000_000u64
+    AuthClaims {
+        tenant_id: "rec",
+        api_key: "rec-key",
+        identity: identity.clone(),
+        name: identity.clone(),
+        exp: now_s + 300,
+        nbf: now_s - 60,
+        grant: VideoGrant {
+            room_join: false, room_create: false, room_list: false, room_admin: false,
+            room: "", can_publish: false, can_subscribe: false, can_publish_data: false,
+            can_update_own_metadata: false, agent: true,
+        },
+        voice_attr: .None,
+    }
+}
+
+priv fn rr_peer_claims(identity: str, room: str, is_agent: bool) -> AuthClaims {
+    let now_s = 1_700_000_000u64
+    AuthClaims {
+        tenant_id: "rec",
+        api_key: "rec-key",
+        identity: identity.clone(),
+        name: identity.clone(),
+        exp: now_s + 300,
+        nbf: now_s - 60,
+        grant: VideoGrant {
+            room_join: true, room_create: false, room_list: false, room_admin: false,
+            room: room.clone(), can_publish: true, can_subscribe: true, can_publish_data: true,
+            can_update_own_metadata: false, agent: is_agent,
+        },
+        voice_attr: .None,
+    }
+}
+
+priv fn rr_exchange_dtls(a: WebRtcSession, b: WebRtcSession) -> bool needs { NativeWebRtc } {
+    for _ in 0..64 {
+        let sa = a.dtls_step()
+        let sb = b.dtls_step()
+        while true {
+            match a.pop_outbound() {
+                .Some(pkt) => { let _ = b.feed_datagram(pkt.view_of()) },
+                .None => { break },
+            }
+        }
+        while true {
+            match b.pop_outbound() {
+                .Some(pkt) => { let _ = a.feed_datagram(pkt.view_of()) },
+                .None => { break },
+            }
+        }
+        if sa == 2 && sb == 2 { return true }
+        if sa == 0 || sb == 0 { return false }
+    }
+    false
+}
+
+test "recovery: release_offer requeues only claimed pending jobs" {
+    let tenants = TenantRegistry.new()
+    assert tenants.register(rr_test_tenant())
+    let reg = DispatchRegistry.new(tenants)
+    let meta = r#"{"agentIdentity":"agent-1","participantIdentity":"visitor-1"}"#
+
+    let .Some(j_pending) = reg.create_dispatch(DispatchRequest {
+        tenant_id: "rec", room_name: "r1", agent_name: "demo-frontdesk-preview", metadata_json: meta.clone(),
+    }, 1000u64) else { assert false; return }
+    let .Some(j_accepted) = reg.create_dispatch(DispatchRequest {
+        tenant_id: "rec", room_name: "r2", agent_name: "demo-frontdesk-preview", metadata_json: meta.clone(),
+    }, 1001u64) else { assert false; return }
+    let .Some(j_deleted) = reg.create_dispatch(DispatchRequest {
+        tenant_id: "rec", room_name: "r3", agent_name: "demo-frontdesk-preview", metadata_json: meta,
+    }, 1002u64) else { assert false; return }
+
+    // Unclaimed pending job cannot be released.
+    assert !reg.release_offer("rec", j_pending.dispatch_id)
+
+    let .Some(c1) = reg.claim_pending_job("rec", "demo-frontdesk-preview") else { assert false; return }
+    let .Some(c2) = reg.claim_pending_job("rec", "demo-frontdesk-preview") else { assert false; return }
+    let .Some(c3) = reg.claim_pending_job("rec", "demo-frontdesk-preview") else { assert false; return }
+    assert c1.dispatch_id == j_pending.dispatch_id
+    assert c2.dispatch_id == j_accepted.dispatch_id
+    assert c3.dispatch_id == j_deleted.dispatch_id
+    assert reg.claim_pending_job("rec", "demo-frontdesk-preview").is_none()
+
+    // Accept c2, delete c3; leave c1 claimed & Pending.
+    assert reg.accept_job("rec", c2.dispatch_id)
+    assert reg.delete_dispatch("rec", c3.dispatch_id)
+
+    // Releasing accepted or deleted jobs must fail and never redeliver them.
+    assert !reg.release_offer("rec", c2.dispatch_id)
+    assert !reg.release_offer("rec", c3.dispatch_id)
+    // Releasing claimed Pending job succeeds once.
+    assert reg.release_offer("rec", c1.dispatch_id)
+    assert !reg.release_offer("rec", c1.dispatch_id)
+
+    // Replacement worker claims only c1 and nothing else.
+    let .Some(reclaimed) = reg.claim_pending_job("rec", "demo-frontdesk-preview") else { assert false; return }
+    assert reclaimed.dispatch_id == j_pending.dispatch_id
+    assert reg.claim_pending_job("rec", "demo-frontdesk-preview").is_none()
+}
+
+test "recovery: worker disconnect releases pending offers, guards active jobs, and deactivates departed tracks" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let .Some(d) = rr_test_daemon() else { assert false; return }
+        let now_ms = 1_700_000_000_000u64
+        let meta = r#"{"agentIdentity":"agent","participantIdentity":"visitor"}"#
+        let fds: Vec<i32> = [
+            rr_attach_conn(mut d, rr_worker_claims("worker-1"), .AgentWs),
+            rr_attach_conn(mut d, rr_worker_claims("worker-2"), .AgentWs),
+        ]
+        assert d.host.rooms.create_room("rec", "room-a", default_room_limits(), now_ms)
+        assert d.host.rooms.create_room("rec", "room-b", default_room_limits(), now_ms)
+        let .Some(j_active) = d.host.dispatches.create_dispatch(DispatchRequest {
+            tenant_id: "rec", room_name: "room-a", agent_name: "demo-frontdesk-preview", metadata_json: meta.clone(),
+        }, now_ms) else { assert false; return }
+        let .Some(j_unanswered) = d.host.dispatches.create_dispatch(DispatchRequest {
+            tenant_id: "rec", room_name: "room-b", agent_name: "demo-frontdesk-preview", metadata_json: meta,
+        }, now_ms + 1) else { assert false; return }
+
+        // Pause worker-2 so worker-1 receives both offers.
+        d.conns[1].agent_full = true
+        pump_webrtc_and_agents(mut d, now_ms)
+        pump_webrtc_and_agents(mut d, now_ms + 1)
+        assert d.conns[0].pending_offers.len() == 2
+
+        // Worker-1 accepts j_active, leaves j_unanswered pending.
+        let accept_wire = encode_worker_message(.Availability(LkAvailabilityResp {
+            job_id: j_active.dispatch_id.clone(), available: true, participant_identity: "agent",
+        }))
+        handle_agent_proto_message(mut d, 0, accept_wire.view_of(), now_ms + 2)
+        assert d.conns[0].active_jobs.len() == 1
+        assert d.conns[0].pending_offers.len() == 1
+
+        // Non-owning worker-2 cannot complete worker-1's active job.
+        let spoof_done = encode_worker_message(.UpdateJob(LkUpdateJobStatus {
+            job_id: j_active.dispatch_id.clone(), status: 2u32,
+        }))
+        handle_agent_proto_message(mut d, 1, spoof_done.view_of(), now_ms + 3)
+        let listed_a = d.host.dispatches.list_dispatches("rec", "room-a")
+        assert listed_a.len() == 1 && listed_a[0].state == .Accepted
+
+        // Worker-1 crashes; worker-2 becomes available and receives ONLY j_unanswered.
+        d.conns[0].closed = true
+        cleanup_closed_conns(mut d, now_ms + 4)
+        assert d.conns.len() == 1
+        d.conns[0].agent_full = false
+        pump_webrtc_and_agents(mut d, now_ms + 5)
+        assert d.conns[0].pending_offers.len() == 1
+        assert d.conns[0].pending_offers[0].dispatch_id == j_unanswered.dispatch_id
+
+        // Now verify departed publisher SubTrackBinding deactivation + retransmit buffer drop.
+        fds.push(rr_attach_conn(mut d, rr_peer_claims("visitor", "room-a", false), .RtcWs))
+        let v_idx = d.conns.len() - 1
+        init_rtc_proto_session(mut d, v_idx, now_ms + 10)
+        fds.push(rr_attach_conn(mut d, rr_peer_claims("agent", "room-a", true), .RtcWs))
+        let a_idx = d.conns.len() - 1
+        init_rtc_proto_session(mut d, a_idx, now_ms + 11)
+        let add_wire = encode_signal_request(.AddTrack(LkAddTrackRequest { cid: "a1", name: "a1", source: 2u32 }))
+        handle_rtc_proto_request(mut d, a_idx, add_wire.view_of(), now_ms + 12)
+        assert d.conns[v_idx].sub_tracks.len() == 1
+        assert d.conns[v_idx].sub_tracks[0].active
+        let old_ssrc = d.conns[v_idx].sub_tracks[0].out_ssrc
+        let sample = marshal_rtp(RtpFrame {
+            payload_type: 111u8, sequence_number: 42u16, timestamp: 960u32, ssrc: old_ssrc,
+            marker: false, codec: .Opus, payload: [1u8, 2u8, 3u8, 4u8],
+            playout_delay_min_ms: .None, playout_delay_max_ms: .None,
+        }, 0u8)
+        let .Some(sample_wire) = sample else { assert false; return }
+        remember_rtp(mut d.conns[v_idx].sub_tracks[0].retransmit, sample_wire.view_of(), now_ms + 13)
+        assert take_retransmit(mut d.conns[v_idx].sub_tracks[0].retransmit, old_ssrc, 42u16, now_ms + 14).is_some()
+
+        // First agent crashes -> visitor's stale binding is deactivated and buffer dropped.
+        d.conns[a_idx].closed = true
+        cleanup_closed_conns(mut d, now_ms + 15)
+        assert !d.conns[v_idx].sub_tracks[0].active
+        assert take_retransmit(mut d.conns[v_idx].sub_tracks[0].retransmit, old_ssrc, 42u16, now_ms + 16).is_none()
+
+        d.close_all()
+        NativeNet.close(d.listen_fd)
+        for fd in fds { NativeNet.close(fd) }
+    }
+}
+
+test "retransmit: subscriber RTCP NACK replays cached RTP over DTLS-SRTP with bounded attempts and expiry" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let .Some(d) = rr_test_daemon() else { assert false; return }
+        let now_ms = 1_700_000_000_000u64
+        let fd = rr_attach_conn(mut d, rr_peer_claims("visitor", "room-nack", false), .RtcWs)
+
+        // Create memory-pipe DTLS-SRTP pair: server (sub_rtc) <-> client.
+        let .Some(server_sub) = webrtc_create_mem(false) else { assert false; return }
+        let .Some(client_peer) = webrtc_create_mem(true) else { assert false; return }
+        let .Some(sfp) = server_sub.local_fingerprint() else { assert false; return }
+        let .Some(cfp) = client_peer.local_fingerprint() else { assert false; return }
+        assert server_sub.set_remote_fingerprint(cfp)
+        assert client_peer.set_remote_fingerprint(sfp)
+        assert rr_exchange_dtls(server_sub, client_peer)
+
+        let out_ssrc = 0x31000099u32
+        d.conns[0].sub_rtc = .Some(server_sub)
+        d.conns[0].sub_tracks.push(SubTrackBinding {
+            publisher_sid: "PA_agent_1",
+            publisher_identity: "agent",
+            track_sid: "TR_1",
+            mid: "1",
+            out_ssrc: out_ssrc,
+            send_red: false,
+            active: true,
+            retransmit: new_retransmit_buffer(out_ssrc),
+        })
+
+        // Original RTP sent & cached on the binding (simulated lost in transit to client).
+        let .Some(orig_wire) = marshal_rtp(RtpFrame {
+            payload_type: 111u8, sequence_number: 777u16, timestamp: 48000u32, ssrc: out_ssrc,
+            marker: true, codec: .Opus, payload: [0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8],
+            playout_delay_min_ms: .None, playout_delay_max_ms: .None,
+        }, 0u8) else { assert false; return }
+        assert server_sub.send_rtp(orig_wire.view_of()).is_some()
+        // Drop the original protected datagram to simulate packet loss.
+        assert server_sub.pop_outbound().is_some()
+        remember_rtp(mut d.conns[0].sub_tracks[0].retransmit, orig_wire.view_of(), now_ms)
+
+        // 1. NACK with wrong SSRC replays nothing.
+        let bad_nack = marshal_rtcp_nack(RtcpNack {
+            sender_ssrc: 0x11111111u32, media_ssrc: out_ssrc + 1, missing_seqs: [777u16],
+        })
+        assert handle_subscriber_rtcp(mut d.conns[0], server_sub, bad_nack.view_of(), now_ms + 50) == 0
+
+        // 2. NACK for expired packet (>= 1000ms) replays nothing.
+        let good_nack = marshal_rtcp_nack(RtcpNack {
+            sender_ssrc: 0x11111111u32, media_ssrc: out_ssrc, missing_seqs: [777u16],
+        })
+        assert handle_subscriber_rtcp(mut d.conns[0], server_sub, good_nack.view_of(), now_ms + 1000) == 0
+
+        // 3. First valid NACK (within 1000ms) via SRTCP -> replays exact original RTP bytes!
+        assert client_peer.send_rtcp(good_nack.view_of()).is_some()
+        let .Some(srtcp_pkt) = client_peer.pop_outbound() else { assert false; return }
+        assert server_sub.feed_datagram(srtcp_pkt.view_of())
+        let .Some(dec_rtcp) = server_sub.recv_rtcp() else { assert false; return }
+        assert handle_subscriber_rtcp(mut d.conns[0], server_sub, dec_rtcp.view_of(), now_ms + 100) == 1
+        let .Some(srtp_retry1) = server_sub.pop_outbound() else { assert false; return }
+        assert client_peer.feed_datagram(srtp_retry1.view_of())
+        let .Some(got1) = client_peer.recv_rtp() else { assert false; return }
+        assert got1.len() == orig_wire.len()
+        for idx in 0..orig_wire.len() {
+            assert got1[idx] == orig_wire[idx]
+        }
+
+        // 4. Second valid NACK succeeds (2nd try); third NACK is refused (max 2 attempts, never recached).
+        assert handle_subscriber_rtcp(mut d.conns[0], server_sub, good_nack.view_of(), now_ms + 200) == 1
+        assert server_sub.pop_outbound().is_some()
+        assert handle_subscriber_rtcp(mut d.conns[0], server_sub, good_nack.view_of(), now_ms + 300) == 0
+        assert server_sub.pop_outbound().is_none()
+
+        // 5. Inactive/departed binding ignores NACK even on fresh packet.
+        let .Some(orig2) = marshal_rtp(RtpFrame {
+            payload_type: 111u8, sequence_number: 778u16, timestamp: 48960u32, ssrc: out_ssrc,
+            marker: false, codec: .Opus, payload: [0x11u8, 0x22u8],
+            playout_delay_min_ms: .None, playout_delay_max_ms: .None,
+        }, 0u8) else { assert false; return }
+        remember_rtp(mut d.conns[0].sub_tracks[0].retransmit, orig2.view_of(), now_ms + 310)
+        d.conns[0].sub_tracks[0].active = false
+        let nack2 = marshal_rtcp_nack(RtcpNack {
+            sender_ssrc: 0x11111111u32, media_ssrc: out_ssrc, missing_seqs: [778u16],
+        })
+        assert handle_subscriber_rtcp(mut d.conns[0], server_sub, nack2.view_of(), now_ms + 320) == 0
+
+        client_peer.close()
+        d.close_all()
+        NativeNet.close(d.listen_fd)
+        NativeNet.close(fd)
+    }
+}

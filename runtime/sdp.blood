@@ -1,0 +1,588 @@
+// RFC 4566 / RFC 8843 (BUNDLE) / WebRTC SDP parser and offer/answer builder:
+// supports m=audio (Opus + RFC 2198 RED + playout-delay extmap) and
+// m=application (UDP/DTLS/SCTP webrtc-datachannel, sctp-port 5000) + passive ICE-TCP candidates.
+namespace bloodkit_runtime
+
+@derive(Copy, std.Eq)
+pub enum SdpMediaKind {
+    Audio,
+    Video,
+    Application,
+    Other,
+}
+
+pub struct SdpMediaSection {
+    pub kind: SdpMediaKind,
+    pub mid: str,
+    pub direction: str,
+    pub sctp_port: u16,
+    pub opus_pt: u8,
+    pub red_pt: u8,
+    pub playout_delay_ext_id: u8,
+    pub msid_stream: str,
+    pub msid_track: str,
+    pub ssrc: u32,
+}
+
+pub struct SdpAudioOffer {
+    pub ice_ufrag: str,
+    pub ice_pwd: str,
+    pub fingerprint_sha256: str,
+    pub setup_role: str,
+    pub supports_opus: bool,
+    pub supports_red: bool,
+    pub opus_pt: u8,
+    pub red_pt: u8,
+    pub playout_delay_ext_id: u8,
+    pub has_application: bool,
+    pub sctp_port: u16,
+    pub sections: Vec<SdpMediaSection>,
+    pub candidates: Vec<str>,
+}
+
+priv fn parse_u64_default(s: str, fallback: u64) -> u64 {
+    let trimmed = s.trim()
+    if trimmed.is_empty() { return fallback }
+    try { std.num.parse_u64(trimmed)? } catch {
+        std.Malformed { .. } => fallback,
+        std.Overflow { .. } => fallback,
+    }
+}
+
+priv fn extract_ice_ufrag_pwd(ice_desc: str) -> (str, str) {
+    let ufrag = ""
+    let pwd = ""
+    for line_raw in ice_desc.lines() {
+        let line = line_raw.trim()
+        if line.starts_with("a=ice-ufrag:") {
+            ufrag = line[12..].clone()
+        } else if line.starts_with("a=ice-pwd:") {
+            pwd = line[10..].clone()
+        }
+    }
+    (ufrag, pwd)
+}
+
+// The passive proxy only answers connectivity checks. The peer must nominate the pair.
+priv fn uses_ice_lite(ice_desc: str) -> bool {
+    for line in ice_desc.lines() {
+        if line.trim() == "a=ice-lite" { return true }
+    }
+    false
+}
+
+priv fn extract_ice_candidates(ice_desc: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line_raw in ice_desc.lines() {
+        let line = line_raw.trim()
+        if line.starts_with("a=candidate:") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+pub fn parse_sdp_audio_offer(sdp: str) -> Option<SdpAudioOffer> {
+    let ufrag = ""
+    let pwd = ""
+    let fp = ""
+    let setup = "actpass"
+    let has_opus = false
+    let has_red = false
+    let opus_pt: u8 = 111
+    let red_pt: u8 = 63
+    let pd_ext: u8 = 0
+    let has_app = false
+    let sctp_port: u16 = 5000
+    let cands: Vec<str> = []
+    let sections: Vec<SdpMediaSection> = []
+    let has_cur = false
+    let cur = SdpMediaSection {
+        kind: .Other,
+        mid: "",
+        direction: "sendrecv",
+        sctp_port: 5000u16,
+        opus_pt: 0u8,
+        red_pt: 0u8,
+        playout_delay_ext_id: 0u8,
+        msid_stream: "",
+        msid_track: "",
+        ssrc: 0u32,
+    }
+
+    for line_raw in sdp.lines() {
+        let line = line_raw.trim()
+        if line.starts_with("m=") {
+            if has_cur {
+                sections.push(cur.clone())
+            }
+            let kind: SdpMediaKind = if line.starts_with("m=audio ") {
+                .Audio
+            } else if line.starts_with("m=video ") {
+                .Video
+            } else if line.starts_with("m=application ") {
+                has_app = true
+                .Application
+            } else {
+                .Other
+            }
+            cur = SdpMediaSection {
+                kind: kind,
+                mid: "${sections.len()}",
+                direction: "sendrecv",
+                sctp_port: 5000u16,
+                opus_pt: 0u8,
+                red_pt: 0u8,
+                playout_delay_ext_id: 0u8,
+                msid_stream: "",
+                msid_track: "",
+                ssrc: 0u32,
+            }
+            has_cur = true
+        } else if line.starts_with("a=ice-ufrag:") {
+            if ufrag.is_empty() { ufrag = line[12..].clone() }
+        } else if line.starts_with("a=ice-pwd:") {
+            if pwd.is_empty() { pwd = line[10..].clone() }
+        } else if line.starts_with("a=fingerprint:sha-256 ") || line.starts_with("a=fingerprint:SHA-256 ") {
+            if fp.is_empty() { fp = line[22..].clone() }
+        } else if line.starts_with("a=setup:") {
+            setup = line[8..].clone()
+        } else if line.starts_with("a=mid:") && has_cur {
+            cur.mid = line[6..].clone()
+        } else if line == "a=sendonly" || line == "a=recvonly" || line == "a=sendrecv" || line == "a=inactive" {
+            if has_cur { cur.direction = line[2..].clone() }
+        } else if line.starts_with("a=sctp-port:") {
+            let p = parse_u64_default(line[12..].clone(), 5000u64)
+            if p >= 1 && p <= 65535 {
+                sctp_port = p.to_u16()
+                if has_cur { cur.sctp_port = sctp_port }
+            }
+        } else if line.starts_with("a=rtpmap:") {
+            let tail = line[9..].clone()
+            let parts = tail.split(" ")
+            let pt_u64 = if parts.len() > 0 { parse_u64_default(parts[0], 0u64) } else { 0u64 }
+            if line.contains("opus/48000") || line.contains("OPUS/48000") {
+                has_opus = true
+                if pt_u64 >= 1 && pt_u64 <= 127 {
+                    opus_pt = pt_u64.to_u8()
+                    if has_cur { cur.opus_pt = opus_pt }
+                }
+            }
+            if line.contains("red/48000") || line.contains("RED/48000") {
+                has_red = true
+                if pt_u64 >= 1 && pt_u64 <= 127 {
+                    red_pt = pt_u64.to_u8()
+                    if has_cur { cur.red_pt = red_pt }
+                }
+            }
+        } else if line.starts_with("a=extmap:") && line.contains("playout-delay") {
+            let tail = line[9..].clone()
+            let parts = tail.split(" ")
+            if parts.len() > 0 {
+                let id_opt = parse_u64_default(parts[0], 0u64)
+                if id_opt >= 1 && id_opt <= 14 {
+                    pd_ext = id_opt.to_u8()
+                    if has_cur { cur.playout_delay_ext_id = pd_ext }
+                }
+            }
+        } else if line.starts_with("a=msid:") && has_cur {
+            let tail = line[7..].clone()
+            let parts = tail.split(" ")
+            if parts.len() >= 1 { cur.msid_stream = parts[0].clone() }
+            if parts.len() >= 2 { cur.msid_track = parts[1].clone() }
+        } else if line.starts_with("a=ssrc:") && has_cur && cur.ssrc == 0 {
+            let tail = line[7..].clone()
+            let parts = tail.split(" ")
+            if parts.len() > 0 {
+                let sv = parse_u64_default(parts[0], 0u64)
+                if sv > 0 && sv <= 4294967295 {
+                    cur.ssrc = sv.to_u32()
+                }
+            }
+        } else if line.starts_with("a=candidate:") {
+            cands.push(line.clone())
+        }
+    }
+    if has_cur {
+        sections.push(cur)
+    }
+
+    if ufrag.is_empty() || pwd.is_empty() || fp.is_empty() {
+        return .None
+    }
+    .Some(SdpAudioOffer {
+        ice_ufrag: ufrag,
+        ice_pwd: pwd,
+        fingerprint_sha256: fp,
+        setup_role: setup,
+        supports_opus: has_opus,
+        supports_red: has_red,
+        opus_pt: opus_pt,
+        red_pt: red_pt,
+        playout_delay_ext_id: pd_ext,
+        has_application: has_app,
+        sctp_port: sctp_port,
+        sections: sections,
+        candidates: cands,
+    })
+}
+
+pub fn format_passive_ice_tcp_candidate(ip: str, port: u16) -> str {
+    "a=candidate:tcp1 1 tcp 1518280447 ${ip} ${port} typ host tcptype passive"
+}
+
+// Build a minimal ICE SDP description string suitable for libjuice set_remote_description
+// from an arbitrary WebRTC Offer/Answer SDP.
+pub fn extract_ice_remote_sdp(sdp: str) -> Option<str> {
+    let .Some(parsed) = parse_sdp_audio_offer(sdp) else { return .None }
+    let out = std.bytes.Bytes.new()
+    out.push_str("a=ice-ufrag:")
+    out.push_str(parsed.ice_ufrag)
+    out.push_str("\r\na=ice-pwd:")
+    out.push_str(parsed.ice_pwd)
+    out.push_str("\r\n")
+    for c in parsed.candidates {
+        out.push_str(c)
+        out.push_str("\r\n")
+    }
+    match try { out.to_str()? } {
+        .Ok(s) => .Some(s),
+        .Err(_) => .None,
+    }
+}
+
+// Preserve original Wave 1 audio-only answer helper for existing tests.
+pub fn build_sdp_audio_answer(
+    ice_desc: str,
+    local_fingerprint: str,
+    negotiate_red: bool,
+    playout_ext_id: u8,
+) -> str {
+    let (ufrag, pwd) = extract_ice_ufrag_pwd(ice_desc)
+    let cands = extract_ice_candidates(ice_desc)
+    let out = std.bytes.Bytes.new()
+    out.push_str("v=0\r\n")
+    out.push_str("o=bloodkit 1 1 IN IP4 127.0.0.1\r\n")
+    out.push_str("s=bloodkit-rtc\r\n")
+    out.push_str("t=0 0\r\n")
+    if uses_ice_lite(ice_desc) { out.push_str("a=ice-lite\r\n") }
+    out.push_str("a=group:BUNDLE 0\r\n")
+    if negotiate_red {
+        out.push_str("m=audio 9 UDP/TLS/RTP/SAVPF 63 111\r\n")
+    } else {
+        out.push_str("m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n")
+    }
+    out.push_str("c=IN IP4 0.0.0.0\r\n")
+    out.push_str("a=mid:0\r\n")
+    out.push_str("a=sendrecv\r\n")
+    out.push_str("a=rtcp-mux\r\n")
+    out.push_str("a=setup:passive\r\n")
+    out.push_str("a=fingerprint:sha-256 ")
+    out.push_str(local_fingerprint)
+    out.push_str("\r\n")
+    if !ufrag.is_empty() {
+        out.push_str("a=ice-ufrag:")
+        out.push_str(ufrag)
+        out.push_str("\r\n")
+    }
+    if !pwd.is_empty() {
+        out.push_str("a=ice-pwd:")
+        out.push_str(pwd)
+        out.push_str("\r\n")
+    }
+    if negotiate_red {
+        out.push_str("a=rtpmap:63 red/48000/2\r\n")
+        out.push_str("a=fmtp:63 111/111\r\n")
+    }
+    out.push_str("a=rtpmap:111 opus/48000/2\r\n")
+    out.push_str("a=fmtp:111 minptime=10;useinbandfec=1\r\n")
+    if playout_ext_id >= 1 && playout_ext_id <= 14 {
+        out.push_str("a=extmap:")
+        out.push_u64(playout_ext_id.to_u64())
+        out.push_str(" http://www.webrtc.org/experiments/rtp-hdrext/playout-delay\r\n")
+    }
+    for c in cands {
+        out.push_str(c)
+        out.push_str("\r\n")
+    }
+    match try { out.to_str()? } {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+}
+
+// Build a full RFC 3264 / BUNDLE SDP Answer mirroring every m= section & mid of a WebRTC Offer
+// (supporting m=application UDP/DTLS/SCTP webrtc-datachannel, m=audio Opus+RED, and passive ICE-TCP).
+pub fn build_sdp_answer_for_offer(
+    offer: SdpAudioOffer,
+    ice_desc: str,
+    local_fingerprint: str,
+    extra_cands: Vec<str>,
+    ice_tcp_ip: str,
+    ice_tcp_port: u16,
+    session_version: u64,
+) -> str {
+    let (ufrag, pwd) = extract_ice_ufrag_pwd(ice_desc)
+    let cands = extract_ice_candidates(ice_desc)
+    for ec in extra_cands {
+        if !ec.is_empty() { cands.push(ec.clone()) }
+    }
+    if ice_tcp_port > 0 && !ice_tcp_ip.is_empty() {
+        cands.push(format_passive_ice_tcp_candidate(ice_tcp_ip, ice_tcp_port))
+    }
+
+    let bundle_mids = std.bytes.Bytes.new()
+    let active_count = 0u64
+    for sec in offer.sections {
+        if sec.kind == .Audio || sec.kind == .Application {
+            if active_count > 0 { bundle_mids.push_str(" ") }
+            bundle_mids.push_str(sec.mid)
+            active_count += 1
+        }
+    }
+    let bundle_str = match try { bundle_mids.to_str()? } {
+        .Ok(s) => s,
+        .Err(_) => "0",
+    }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("v=0\r\n")
+    out.push_str("o=bloodkit 1 ")
+    out.push_u64(session_version)
+    out.push_str(" IN IP4 127.0.0.1\r\n")
+    out.push_str("s=-\r\n")
+    out.push_str("t=0 0\r\n")
+    if uses_ice_lite(ice_desc) { out.push_str("a=ice-lite\r\n") }
+    out.push_str("a=extmap-allow-mixed\r\n")
+    if !bundle_str.is_empty() {
+        out.push_str("a=group:BUNDLE ")
+        out.push_str(bundle_str)
+        out.push_str("\r\n")
+    }
+    out.push_str("a=msid-semantic: WMS *\r\n")
+
+    let first_active = true
+    for sec in offer.sections {
+        if sec.kind == .Application {
+            out.push_str("m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n")
+            out.push_str("c=IN IP4 0.0.0.0\r\n")
+            out.push_str("a=mid:")
+            out.push_str(sec.mid)
+            out.push_str("\r\n")
+            out.push_str("a=ice-ufrag:")
+            out.push_str(ufrag)
+            out.push_str("\r\na=ice-pwd:")
+            out.push_str(pwd)
+            out.push_str("\r\na=ice-options:trickle\r\n")
+            out.push_str("a=fingerprint:sha-256 ")
+            out.push_str(local_fingerprint)
+            out.push_str("\r\na=setup:passive\r\n")
+            out.push_str("a=sctp-port:")
+            out.push_u64(sec.sctp_port.to_u64())
+            out.push_str("\r\na=max-message-size:${MAX_DATA_MESSAGE}\r\n")
+            if first_active {
+                for c in cands {
+                    out.push_str(c)
+                    out.push_str("\r\n")
+                }
+                first_active = false
+            }
+        } else if sec.kind == .Audio {
+            let opt: u8 = if sec.opus_pt > 0 { sec.opus_pt } else { 111u8 }
+            let rpt: u8 = sec.red_pt
+            out.push_str("m=audio 9 UDP/TLS/RTP/SAVPF ")
+            if rpt > 0 {
+                out.push_u64(rpt.to_u64())
+                out.push_str(" ")
+            }
+            out.push_u64(opt.to_u64())
+            out.push_str("\r\nc=IN IP4 0.0.0.0\r\n")
+            out.push_str("a=mid:")
+            out.push_str(sec.mid)
+            out.push_str("\r\n")
+            out.push_str("a=ice-ufrag:")
+            out.push_str(ufrag)
+            out.push_str("\r\na=ice-pwd:")
+            out.push_str(pwd)
+            out.push_str("\r\na=ice-options:trickle\r\n")
+            out.push_str("a=fingerprint:sha-256 ")
+            out.push_str(local_fingerprint)
+            out.push_str("\r\na=setup:passive\r\n")
+            let ans_dir = if sec.direction == "sendonly" {
+                "recvonly"
+            } else if sec.direction == "recvonly" {
+                "inactive"
+            } else if sec.direction == "inactive" {
+                "inactive"
+            } else {
+                "recvonly"
+            }
+            out.push_str("a=")
+            out.push_str(ans_dir)
+            out.push_str("\r\na=rtcp-mux\r\n")
+            if rpt > 0 {
+                out.push_str("a=rtpmap:")
+                out.push_u64(rpt.to_u64())
+                out.push_str(" red/48000/2\r\na=fmtp:")
+                out.push_u64(rpt.to_u64())
+                out.push_str(" ")
+                out.push_u64(opt.to_u64())
+                out.push_str("/")
+                out.push_u64(opt.to_u64())
+                out.push_str("\r\n")
+            }
+            out.push_str("a=rtpmap:")
+            out.push_u64(opt.to_u64())
+            out.push_str(" opus/48000/2\r\na=fmtp:")
+            out.push_u64(opt.to_u64())
+            out.push_str(" minptime=10;useinbandfec=1\r\n")
+            if sec.playout_delay_ext_id >= 1 && sec.playout_delay_ext_id <= 14 {
+                out.push_str("a=extmap:")
+                out.push_u64(sec.playout_delay_ext_id.to_u64())
+                out.push_str(" http://www.webrtc.org/experiments/rtp-hdrext/playout-delay\r\n")
+            }
+            if first_active {
+                for c in cands {
+                    out.push_str(c)
+                    out.push_str("\r\n")
+                }
+                first_active = false
+            }
+        } else {
+            // Reject unsupported video/other m-lines cleanly with port 0.
+            let kind_str = if sec.kind == .Video { "video" } else { "application" }
+            out.push_str("m=")
+            out.push_str(kind_str)
+            out.push_str(" 0 UDP/TLS/RTP/SAVPF 96\r\nc=IN IP4 0.0.0.0\r\na=mid:")
+            out.push_str(sec.mid)
+            out.push_str("\r\na=inactive\r\n")
+        }
+    }
+    match try { out.to_str()? } {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+}
+
+pub struct SubAudioOfferTrack {
+    pub mid: str,
+    pub stream_id: str,
+    pub track_sid: str,
+    pub ssrc: u32,
+    pub send_red: bool,
+    pub playout_ext_id: u8,
+}
+
+// Build a Server -> Client Subscriber PC SDP Offer containing:
+//   mid:0 -> m=application UDP/DTLS/SCTP webrtc-datachannel (for _reliable / _lossy DataChannels)
+//   mid:1..N -> optional m=audio sendonly tracks for subscribed remote publishers.
+pub fn build_subscriber_sdp_offer(
+    ice_desc: str,
+    local_fingerprint: str,
+    extra_cands: Vec<str>,
+    ice_tcp_ip: str,
+    ice_tcp_port: u16,
+    tracks: Vec<SubAudioOfferTrack>,
+    session_version: u64,
+) -> str {
+    let (ufrag, pwd) = extract_ice_ufrag_pwd(ice_desc)
+    let cands = extract_ice_candidates(ice_desc)
+    for ec in extra_cands {
+        if !ec.is_empty() { cands.push(ec.clone()) }
+    }
+    if ice_tcp_port > 0 && !ice_tcp_ip.is_empty() {
+        cands.push(format_passive_ice_tcp_candidate(ice_tcp_ip, ice_tcp_port))
+    }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("v=0\r\n")
+    out.push_str("o=bloodkit 2 ")
+    out.push_u64(session_version)
+    out.push_str(" IN IP4 127.0.0.1\r\n")
+    out.push_str("s=-\r\n")
+    out.push_str("t=0 0\r\n")
+    if uses_ice_lite(ice_desc) { out.push_str("a=ice-lite\r\n") }
+    out.push_str("a=extmap-allow-mixed\r\n")
+    out.push_str("a=group:BUNDLE 0")
+    for t in tracks {
+        out.push_str(" ")
+        out.push_str(t.mid)
+    }
+    out.push_str("\r\n")
+    out.push_str("a=msid-semantic: WMS *\r\n")
+
+    // m=application (mid:0)
+    out.push_str("m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n")
+    out.push_str("c=IN IP4 0.0.0.0\r\n")
+    out.push_str("a=mid:0\r\n")
+    out.push_str("a=ice-ufrag:")
+    out.push_str(ufrag)
+    out.push_str("\r\na=ice-pwd:")
+    out.push_str(pwd)
+    out.push_str("\r\na=ice-options:trickle\r\n")
+    out.push_str("a=fingerprint:sha-256 ")
+    out.push_str(local_fingerprint)
+    out.push_str("\r\na=setup:actpass\r\n")
+    out.push_str("a=sctp-port:5000\r\n")
+    out.push_str("a=max-message-size:${MAX_DATA_MESSAGE}\r\n")
+    for c in cands {
+        out.push_str(c)
+        out.push_str("\r\n")
+    }
+
+    // m=audio sections for subscribed tracks
+    for t in tracks {
+        if t.send_red {
+            out.push_str("m=audio 9 UDP/TLS/RTP/SAVPF 63 111\r\n")
+        } else {
+            out.push_str("m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n")
+        }
+        out.push_str("c=IN IP4 0.0.0.0\r\n")
+        out.push_str("a=mid:")
+        out.push_str(t.mid)
+        out.push_str("\r\n")
+        out.push_str("a=ice-ufrag:")
+        out.push_str(ufrag)
+        out.push_str("\r\na=ice-pwd:")
+        out.push_str(pwd)
+        out.push_str("\r\na=ice-options:trickle\r\n")
+        out.push_str("a=fingerprint:sha-256 ")
+        out.push_str(local_fingerprint)
+        out.push_str("\r\na=setup:actpass\r\n")
+        out.push_str("a=sendonly\r\n")
+        out.push_str("a=rtcp-mux\r\n")
+        if t.send_red {
+            out.push_str("a=rtpmap:63 red/48000/2\r\na=fmtp:63 111/111\r\n")
+        }
+        out.push_str("a=rtpmap:111 opus/48000/2\r\na=fmtp:111 minptime=10;useinbandfec=1\r\n")
+        if t.playout_ext_id >= 1 && t.playout_ext_id <= 14 {
+            out.push_str("a=extmap:")
+            out.push_u64(t.playout_ext_id.to_u64())
+            out.push_str(" http://www.webrtc.org/experiments/rtp-hdrext/playout-delay\r\n")
+        }
+        out.push_str("a=msid:")
+        out.push_str(t.stream_id)
+        out.push_str("|")
+        out.push_str(t.track_sid)
+        out.push_str(" ")
+        out.push_str(t.track_sid)
+        out.push_str("\r\n")
+        out.push_str("a=ssrc:")
+        out.push_u64(t.ssrc.to_u64())
+        out.push_str(" cname:bloodkit\r\n")
+        out.push_str("a=ssrc:")
+        out.push_u64(t.ssrc.to_u64())
+        out.push_str(" msid:")
+        out.push_str(t.stream_id)
+        out.push_str("|")
+        out.push_str(t.track_sid)
+        out.push_str(" ")
+        out.push_str(t.track_sid)
+        out.push_str("\r\n")
+    }
+
+    match try { out.to_str()? } {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+}

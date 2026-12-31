@@ -1,0 +1,25 @@
+namespace bloodkit_runtime
+
+test "room expiry clears pending jobs and forwarding before a name is reused" {
+    let .Some(h) = rr_test_host() else { assert false; return }
+    assert h.rooms.create_room("rec", "old", default_room_limits(), 100)
+    assert h.rooms.create_room("rec", "new", default_room_limits(), 200)
+    h.rooms_active = 2
+    for name in ["old", "new"] {
+        let created = h.dispatches.create_dispatch(DispatchRequest {
+            tenant_id: "rec", room_name: name.clone(), agent_name: "demo-frontdesk-preview",
+            metadata_json: r#"{"agentIdentity":"agent","participantIdentity":"visitor"}"#,
+        }, 300)
+        assert created.is_some()
+        h.forwarder.subscribe("rec", name, listener("visitor", .Opus, 0))
+    }
+    h.expire_rooms(60100)
+    assert h.rooms.get_room("rec", "old").is_none()
+    assert h.dispatches.list_dispatches("rec", "old").is_empty()
+    assert h.forwarder.room("rec", "old").is_none()
+    assert h.rooms_active == 1
+    assert h.rooms.create_room("rec", "old", default_room_limits(), 60101)
+    let .Some(job) = h.dispatches.claim_pending_job("rec", "demo-frontdesk-preview") else { assert false; return }
+    assert job.room_name == "new"
+    assert h.forwarder.room("rec", "new").is_some()
+}

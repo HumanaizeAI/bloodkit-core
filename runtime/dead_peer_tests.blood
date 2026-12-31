@@ -1,0 +1,43 @@
+// Offline tests for peers whose socket fails without a goodbye. scripts/tests/net_keepalive.c
+// checks the kernel limits. Helpers come from recovery_retransmit_tests.blood.
+namespace bloodkit_runtime
+
+test "dead peer: a failed socket frees its job and room place while silent clients stay" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let .Some(d) = rr_test_daemon() else { assert false; return }
+        let t = NativeNet.now_ms()
+        let dead: Vec<i32> = [rr_attach_conn(mut d, rr_worker_claims("dead"), .AgentWs)]
+        let clients: Vec<i32> = [rr_attach_conn(mut d, rr_worker_claims("standby"), .AgentWs)]
+        let id = ot_create_job(mut d, "room", t)
+        for name in ["gone", "silent"] {
+            let fd = rr_attach_conn(mut d, rr_peer_claims(name, "room", false), .RtcWs)
+            init_rtc_proto_session(mut d, d.conns.len() - 1, t)
+            if name == "gone" { dead.push(fd) } else { clients.push(fd) }
+        }
+        d.step(0)
+        assert d.conns[0].pending_offers.len() == 1 && d.conns[1].pending_offers.is_empty()
+
+        // Closing with the offer and the join response unread resets both sockets.
+        for fd in dead {
+            let ready: [u8; 1] = [0u8]
+            assert NativeNet.poll_fds([fd], [NET_READ], 2000, mut ready) == 1
+            NativeNet.close(fd)
+        }
+        let tries = 0u64
+        while d.conns.len() > 2 && tries < 500 {
+            d.step(2)
+            tries += 1
+        }
+        d.step(0)
+        assert [c.identity.clone() for c in d.conns] == ["standby", "silent"]
+        assert d.conns[0].pending_offers.len() == 1 && d.conns[0].pending_offers[0].dispatch_id == id
+        let .Some(room) = d.host.rooms.get_room("rec", "room") else { assert false; return }
+        assert !room.participants.contains("gone") && room.participants.contains("silent")
+
+        // The agents SDK's worker socket sends nothing while idle, so silence alone ends nothing.
+        pump_webrtc_and_agents(mut d, t + 3_600_000)
+        cleanup_closed_conns(mut d, t + 3_600_000)
+        assert d.conns.len() == 2
+        ot_close(mut d, clients)
+    }
+}

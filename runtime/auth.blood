@@ -1,0 +1,179 @@
+namespace bloodkit_runtime
+
+pub struct TenantRegistry {
+    priv by_key: Map<str, TenantConfig>,
+}
+
+pub fn TenantRegistry.new() -> TenantRegistry {
+    TenantRegistry { by_key: Map.new() }
+}
+
+pub fn TenantRegistry.register(mut tenants: TenantRegistry, config: TenantConfig) -> bool {
+    if config.tenant_id.is_empty() || config.api_key.is_empty() || config.api_secret.is_empty()
+        || tenants.by_key.contains(config.api_key) { return false }
+    for existing in tenants.by_key.values_view() {
+        if existing.tenant_id == config.tenant_id { return false }
+    }
+    tenants.by_key.insert(config.api_key.clone(), config.clone())
+    true
+}
+
+pub fn TenantRegistry.lookup(tenants: TenantRegistry, api_key: str) -> Option<view TenantConfig> {
+    tenants.by_key.get_view(api_key)
+}
+
+pub fn base64url_encode(input: [u8]) -> str {
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    let out = std.bytes.Bytes.new()
+    let bits = 0u64
+    let count = 0u64
+    for byte in input {
+        bits = (bits << 8) | byte.to_u64()
+        count += 8
+        while count >= 6 {
+            count -= 6
+            out.push_byte(alphabet.byte((bits >> count) & 63))
+        }
+    }
+    if count != 0 { out.push_byte(alphabet.byte((bits << (6 - count)) & 63)) }
+    out.into_str_lossy()
+}
+
+priv fn base64url_digit(byte: u8) -> Option<u64> {
+    if byte >= 65 && byte <= 90 { return .Some(byte.to_u64() - 65) }
+    if byte >= 97 && byte <= 122 { return .Some(byte.to_u64() - 97 + 26) }
+    if byte >= 48 && byte <= 57 { return .Some(byte.to_u64() - 48 + 52) }
+    if byte == 45 { return .Some(62) }
+    if byte == 95 { return .Some(63) }
+    .None
+}
+
+pub fn base64url_decode(input: str) -> Option<Vec<u8>> {
+    if input.len() % 4 == 1 { return .None }
+    let out: Vec<u8> = []
+    let bits = 0u64
+    let count = 0u64
+    for i in 0..input.len() {
+        let .Some(digit) = base64url_digit(input.byte(i)) else { return .None }
+        bits = (bits << 6) | digit
+        count += 6
+        if count >= 8 {
+            count -= 8
+            out.push(((bits >> count) & 255).to_u8())
+        }
+    }
+    // Reject non-canonical encodings with nonzero trailing pad bits.
+    if (bits & ((1u64 << count) - 1)) != 0 { return .None }
+    .Some(out)
+}
+
+@derive(std.Json)
+priv struct JwtHeader {
+    alg: str,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct JwtVideo {
+    room_join: bool = false,
+    room_create: bool = false,
+    room_list: bool = false,
+    room_admin: bool = false,
+    room: str = "",
+    can_publish: bool = true,
+    can_subscribe: bool = true,
+    // LiveKit falls back to canPublish when this is absent.
+    can_publish_data: Option<bool>,
+    @std.Json(omit_empty) can_publish_sources: Vec<str> = [],
+    can_update_own_metadata: bool = false,
+    agent: bool = false,
+}
+
+@derive(std.Json)
+priv struct JwtAttributes {
+    @std.Json(omit_empty, alias: "humanaize.voice") voice: Option<str>,
+}
+
+@derive(std.Json)
+priv struct JwtPayload {
+    iss: str,
+    sub: str = "",
+    name: str = "",
+    exp: u64,
+    nbf: u64 = 0,
+    video: JwtVideo,
+    @std.Json(omit_empty) attributes: Option<JwtAttributes>,
+}
+
+priv fn valid_voice(voice: Option<str>) -> bool {
+    let .Some(value) = voice else { return true }
+    value == "on" || value == "off"
+}
+
+priv fn sign_segments(secret: str, header: str, payload: str) -> Option<str> needs { NativeCrypto } {
+    let input = "${base64url_encode(header)}.${base64url_encode(payload)}"
+    let .Some(signature) = hmac_sha256_32(secret, input) else { return .None }
+    .Some("$input.${base64url_encode(signature)}")
+}
+
+pub fn sign_hs256_jwt(tenant: TenantConfig, claims: AuthClaims) -> Option<str> needs { NativeCrypto } {
+    if tenant.api_secret.is_empty() || tenant.api_key.is_empty() || tenant.api_key != claims.api_key
+        || tenant.tenant_id != claims.tenant_id || !valid_voice(claims.voice_attr) { return .None }
+    let g = claims.grant
+    let video = JwtVideo {
+        room_join: g.room_join, room_create: g.room_create, room_list: g.room_list,
+        room_admin: g.room_admin, room: g.room.clone(), can_publish: g.can_publish,
+        can_subscribe: g.can_subscribe, can_publish_data: .Some(g.can_publish_data),
+        can_update_own_metadata: g.can_update_own_metadata, agent: g.agent,
+        can_publish_sources: g.can_publish_sources.clone(),
+    }
+    let attributes: Option<JwtAttributes> = if claims.voice_attr.is_some() {
+        .Some(JwtAttributes { voice: claims.voice_attr.clone() })
+    } else { .None }
+    let payload = JwtPayload {
+        iss: tenant.api_key.clone(), sub: claims.identity.clone(), name: claims.name.clone(),
+        exp: claims.exp, nbf: claims.nbf, video, attributes,
+    }
+    sign_segments(tenant.api_secret, r#"{"alg":"HS256","typ":"JWT"}"#, std.json.encode(payload))
+}
+
+pub fn verify_hs256_jwt(tenants: TenantRegistry, token: str, now_s: u64) -> Option<AuthClaims> needs { NativeCrypto } {
+    let parts = token.split(".")
+    if parts.len() != 3 || parts[2].len() != 43 { return .None }
+    let .Some(header_bytes) = base64url_decode(parts[0]) else { return .None }
+    let .Some(payload_bytes) = base64url_decode(parts[1]) else { return .None }
+    let .Some(signature) = base64url_decode(parts[2]) else { return .None }
+    let header = try { std.json.decode_bytes<JwtHeader>(header_bytes)? } catch {
+        std.json.Bad { .. } => { return .None }
+    }
+    if header.alg != "HS256" { return .None }
+    let body = try { std.json.decode_bytes<JwtPayload>(payload_bytes)? } catch {
+        std.json.Bad { .. } => { return .None }
+    }
+    let .Some(tenant) = tenants.lookup(body.iss) else { return .None }
+    let input = token[..parts[0].len() + 1 + parts[1].len()]
+    let .Some(mac) = hmac_sha256_32(tenant.api_secret, input) else { return .None }
+    if !ct_eq(mac, signature) || now_s >= body.exp || now_s < body.nbf { return .None }
+    let voice_attr: Option<str> = match body.attributes {
+        .Some(attrs) => attrs.voice.clone(),
+        .None => .None,
+    }
+    if !valid_voice(voice_attr) { return .None }
+    let v = body.video
+    let grant = VideoGrant {
+        room_join: v.room_join, room_create: v.room_create, room_list: v.room_list,
+        room_admin: v.room_admin, room: v.room.clone(), can_publish: v.can_publish,
+        can_subscribe: v.can_subscribe, can_publish_data: v.can_publish_data.unwrap_or(v.can_publish),
+        can_update_own_metadata: v.can_update_own_metadata, agent: v.agent,
+        can_publish_sources: v.can_publish_sources.clone(),
+    }
+    .Some(AuthClaims {
+        tenant_id: tenant.tenant_id.clone(), api_key: body.iss, identity: body.sub,
+        name: body.name, exp: body.exp, nbf: body.nbf, grant, voice_attr,
+    })
+}
+
+pub fn authorize_room_join(claims: AuthClaims, room_name: str) -> bool {
+    claims.grant.room_join && !claims.identity.is_empty() && !room_name.is_empty()
+        && claims.grant.room == room_name
+}

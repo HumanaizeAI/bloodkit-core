@@ -1,0 +1,8 @@
+# Pinned pstack plugin (Claude Code port). Fetched at deploy by scripts/update_pstack.py; bump via PR.
+repo = "https://github.com/michael-denyer/pstack-claude"
+commit = "7a08148e166b5a0f1596f831bfb7aa66234489c5"
+tag = "v1.0.3"
+fetched = "2026-12-28"
+plugin_subdir = "plugins/pstack"
+upstream = "cursor/plugins@e46364b8be46000b7df0f260550cd712afbb8d36"
+assets_sha256 = "0ed0b98b3d9635a8c7b8414328270d3a781b7c4560cc958c4f8e3faa8539684f"

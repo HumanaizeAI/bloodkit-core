@@ -1,0 +1,116 @@
+// Core domain types shared across the BloodKit native RTC runtime.
+namespace bloodkit_runtime
+
+@derive(Copy, std.Eq)
+pub enum AudioCodec {
+    Opus,
+    Red,
+}
+
+@derive(Copy, std.Eq)
+pub enum ParticipantRole {
+    Visitor,
+    Agent,
+    Service,
+}
+
+@derive(Copy, std.Eq)
+pub enum DispatchState {
+    Pending,
+    Accepted,
+    Rejected,
+    Completed,
+    Expired,
+}
+
+// Per-customer tenant credentials and isolation limits.
+pub struct TenantConfig {
+    pub tenant_id: str,
+    pub api_key: str,
+    pub api_secret: str,
+    pub agent_name: str,
+    pub max_rooms: u64,
+    // One more agent this tenant may dispatch. None allows agent_name only.
+    pub secondary_agent_name: Option<str> = .None,
+}
+
+// Verified LiveKit-compatible JWT video/room grants.
+pub struct VideoGrant {
+    pub room_join: bool,
+    pub room_create: bool,
+    pub room_list: bool,
+    pub room_admin: bool,
+    pub room: str,
+    pub can_publish: bool,
+    pub can_subscribe: bool,
+    pub can_publish_data: bool,
+    pub can_update_own_metadata: bool,
+    pub agent: bool = false,
+    // LiveKit source names. Empty places no limit on the source.
+    pub can_publish_sources: Vec<str> = [],
+}
+
+pub struct AuthClaims {
+    pub tenant_id: str,
+    pub api_key: str,
+    pub identity: str,
+    pub name: str,
+    pub exp: u64,
+    pub nbf: u64,
+    pub grant: VideoGrant,
+    pub voice_attr: Option<str>,
+}
+
+// Default room parameters.
+@derive(Copy, std.Eq)
+pub struct RoomLimits {
+    pub empty_timeout_s: u64,
+    pub departure_timeout_s: u64,
+    pub max_participants: u64,
+}
+
+pub fn default_room_limits() -> RoomLimits {
+    RoomLimits {
+        empty_timeout_s: 60,
+        departure_timeout_s: 20,
+        max_participants: 2,
+    }
+}
+
+// Concierge / LiveKit reliable data message envelope.
+pub struct DataPacket {
+    pub tenant_id: str,
+    pub room_name: str,
+    pub sender_identity: str,
+    pub topic: str,
+    pub payload: Vec<u8>,
+    pub reliable: bool,
+    pub epoch: u64,
+}
+
+// RTP media frame carried through the SFU forwarder.
+pub struct RtpFrame {
+    pub payload_type: u8,
+    pub sequence_number: u16,
+    pub timestamp: u32,
+    pub ssrc: u32,
+    pub marker: bool,
+    pub codec: AudioCodec,
+    pub payload: Vec<u8>,
+    pub playout_delay_min_ms: Option<u16>,
+    pub playout_delay_max_ms: Option<u16>,
+}
+
+// Per-tenant dispatch job.
+pub struct DispatchJob {
+    pub dispatch_id: str,
+    pub tenant_id: str,
+    pub room_name: str,
+    pub agent_name: str,
+    pub agent_identity: str,
+    pub participant_identity: str,
+    pub metadata_json: str,
+    pub dispatched_at_ms: u64,
+    pub offered_at_ms: u64,
+    pub state: DispatchState,
+}

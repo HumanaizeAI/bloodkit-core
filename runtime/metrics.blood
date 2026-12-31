@@ -1,0 +1,163 @@
+// Authenticated Prometheus exposition renderer for the Go-free BloodKit runtime.
+namespace bloodkit_runtime
+
+@derive(std.Eq)
+pub struct RuntimeMetricsSnapshot {
+    pub red_primary: u64,
+    pub red_extract: u64,
+    pub red_recovered_blocks: u64,
+    pub red_history: u64,
+    pub red_encode: u64,
+    pub playout_delay_pack: u64,
+    pub playout_delay_unpack: u64,
+    pub seq_observe: u64,
+    pub rooms_active: u64,
+    pub participants_active: u64,
+    pub dispatches_total: u64,
+    pub webrtc_sessions_active: u64,
+    pub srtp_packets_protected: u64,
+    pub srtp_packets_unprotected: u64,
+    pub traps: u64,
+}
+
+pub fn empty_metrics_snapshot() -> RuntimeMetricsSnapshot {
+    RuntimeMetricsSnapshot {
+        red_primary: 0,
+        red_extract: 0,
+        red_recovered_blocks: 0,
+        red_history: 0,
+        red_encode: 0,
+        playout_delay_pack: 0,
+        playout_delay_unpack: 0,
+        seq_observe: 0,
+        rooms_active: 0,
+        participants_active: 0,
+        dispatches_total: 0,
+        webrtc_sessions_active: 0,
+        srtp_packets_protected: 0,
+        srtp_packets_unprotected: 0,
+        traps: 0,
+    }
+}
+
+fn push_metric_line(mut out: std.bytes.Bytes, name: str, val: u64) {
+    out.push_str(name)
+    out.push_byte(32u8)
+    out.push_u64(val)
+    out.push_byte(10u8)
+}
+
+fn push_packet_op_line(mut out: std.bytes.Bytes, op: str, val: u64) {
+    out.push_str("bloodkit_packet_ops_total{op=\"")
+    out.push_str(op)
+    out.push_str("\"} ")
+    out.push_u64(val)
+    out.push_byte(10u8)
+}
+
+// Render RuntimeMetricsSnapshot in Prometheus text exposition format.
+pub fn render_prometheus(s: RuntimeMetricsSnapshot) -> str {
+    let out = std.bytes.Bytes.with_capacity(1536)
+
+    out.push_str("# HELP bloodkit_enabled Whether BloodKit native packet acceleration is enabled.\n")
+    out.push_str("# TYPE bloodkit_enabled gauge\n")
+    out.push_str("bloodkit_enabled 1\n")
+
+    out.push_str("# HELP bloodkit_runtime_go_free Whether the runtime is running Go-free in native Blood.\n")
+    out.push_str("# TYPE bloodkit_runtime_go_free gauge\n")
+    out.push_str("bloodkit_runtime_go_free 1\n")
+
+    out.push_str("# HELP bloodkit_packet_ops_total Total packet processing operations by kind.\n")
+    out.push_str("# TYPE bloodkit_packet_ops_total counter\n")
+    push_packet_op_line(mut out, "red_primary", s.red_primary)
+    push_packet_op_line(mut out, "red_extract", s.red_extract)
+    push_packet_op_line(mut out, "red_recovered_blocks", s.red_recovered_blocks)
+    push_packet_op_line(mut out, "red_history", s.red_history)
+    push_packet_op_line(mut out, "red_encode", s.red_encode)
+    push_packet_op_line(mut out, "playout_delay_pack", s.playout_delay_pack)
+    push_packet_op_line(mut out, "playout_delay_unpack", s.playout_delay_unpack)
+    push_packet_op_line(mut out, "seq_observe", s.seq_observe)
+
+    out.push_str("# HELP bloodkit_rooms_active Currently active voice rooms.\n")
+    out.push_str("# TYPE bloodkit_rooms_active gauge\n")
+    push_metric_line(mut out, "bloodkit_rooms_active", s.rooms_active)
+
+    out.push_str("# HELP bloodkit_participants_active Currently connected participants.\n")
+    out.push_str("# TYPE bloodkit_participants_active gauge\n")
+    push_metric_line(mut out, "bloodkit_participants_active", s.participants_active)
+
+    out.push_str("# HELP bloodkit_dispatches_total Total agent dispatch jobs created.\n")
+    out.push_str("# TYPE bloodkit_dispatches_total counter\n")
+    push_metric_line(mut out, "bloodkit_dispatches_total", s.dispatches_total)
+
+    out.push_str("# HELP bloodkit_webrtc_sessions_active Currently active WebRTC sessions.\n")
+    out.push_str("# TYPE bloodkit_webrtc_sessions_active gauge\n")
+    push_metric_line(mut out, "bloodkit_webrtc_sessions_active", s.webrtc_sessions_active)
+
+    out.push_str("# HELP bloodkit_srtp_packets_protected_total Total outbound RTP/RTCP packets protected by SRTP.\n")
+    out.push_str("# TYPE bloodkit_srtp_packets_protected_total counter\n")
+    push_metric_line(mut out, "bloodkit_srtp_packets_protected_total", s.srtp_packets_protected)
+
+    out.push_str("# HELP bloodkit_srtp_packets_unprotected_total Total inbound RTP/RTCP packets unprotected by SRTP.\n")
+    out.push_str("# TYPE bloodkit_srtp_packets_unprotected_total counter\n")
+    push_metric_line(mut out, "bloodkit_srtp_packets_unprotected_total", s.srtp_packets_unprotected)
+
+    out.push_str("# HELP bloodkit_traps_total Total caught native runtime traps.\n")
+    out.push_str("# TYPE bloodkit_traps_total counter\n")
+    push_metric_line(mut out, "bloodkit_traps_total", s.traps)
+
+    out.into_str_lossy()
+}
+
+// For authenticated collectors only. Spare slots cannot cross quota boundaries.
+pub fn render_room_slots_prometheus(rooms: RoomStore) -> str {
+    let (used, capacity) = rooms.room_slots()
+    let out = std.bytes.Bytes.new()
+    out.push_str("# HELP bloodkit_room_slots_used Rooms counted against creation quotas.\n")
+    out.push_str("# TYPE bloodkit_room_slots_used gauge\n")
+    push_metric_line(mut out, "bloodkit_room_slots_used", used)
+    out.push_str("# HELP bloodkit_room_slots_capacity Sum of room quotas capped at u64 maximum.\n")
+    out.push_str("# TYPE bloodkit_room_slots_capacity gauge\n")
+    push_metric_line(mut out, "bloodkit_room_slots_capacity", capacity)
+    out.into_str_lossy()
+}
+
+fn starts_with_basic_scheme(s: str) -> bool {
+    if s.len() < 6 { return false }
+    let b0 = s.byte(0)
+    let b1 = s.byte(1)
+    let b2 = s.byte(2)
+    let b3 = s.byte(3)
+    let b4 = s.byte(4)
+    let b5 = s.byte(5)
+    (b0 == 66u8 || b0 == 98u8)
+        && (b1 == 65u8 || b1 == 97u8)
+        && (b2 == 83u8 || b2 == 115u8)
+        && (b3 == 73u8 || b3 == 105u8)
+        && (b4 == 67u8 || b4 == 99u8)
+        && b5 == 32u8
+}
+
+// Verify HTTP Basic authentication against expected credentials using OpenSSL Base64
+// encoding and constant-time equality (ct_eq).
+pub fn verify_basic_auth(req: HttpRequest, expected_user: str, expected_pass: str) -> bool needs { NativeCrypto } {
+    let .Some(auth_val) = req.headers.get_view_str("authorization") else { return false }
+    let trimmed = auth_val.trim()
+    if !starts_with_basic_scheme(trimmed) { return false }
+    let provided = trimmed[6..].trim()
+
+    let creds = std.bytes.Bytes.with_capacity(expected_user.len() + 1 + expected_pass.len())
+    creds.push_str(expected_user)
+    creds.push_byte(58u8)
+    creds.push_str(expected_pass)
+
+    let in_len = creds.len()
+    let needed = 4 * ((in_len + 2) / 3) + 1
+    let encoded = Vec.zeroed_u8(needed)
+    let n = NativeCrypto.base64_encode(creds.view_of(), mut encoded.items.slice_mut(0, needed))
+    if n <= 0 { return false }
+
+    let provided_bytes = std.bytes.Bytes.with_capacity(provided.len())
+    provided_bytes.push_str(provided)
+    ct_eq(provided_bytes.view_of(), encoded.view_of()[..n.to_u64()])
+}

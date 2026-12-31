@@ -1,0 +1,101 @@
+# Go-free BloodKit native RTC host container build (Linux x86_64 / arm64).
+# Links established native libraries: OpenSSL 3 (DTLS-SRTP/HMAC/SHA),
+# Cisco libsrtp2 (RFC 3711 SRTP), libjuice (RFC 8445 ICE/STUN/TURN),
+# and libusrsctp (RFC 8831 SCTP WebRTC DataChannels).
+# Zero Go toolchain or runtime dependency.
+
+FROM debian:bookworm-slim AS builder
+
+ARG TARGETARCH
+ARG BLOOD_VERSION=0.0.26
+ARG BLOOD_JOBS=2
+ARG LIBJUICE_VERSION=1.7.7
+ARG LIBJUICE_SHA256=dd14e73b6d308d9101e56c5cea7444f8b002621a28465faa5c14d09ae0c4351a
+
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    clang-16 \
+    cmake \
+    curl \
+    git \
+    libc6-dev \
+    libsrtp2-dev \
+    libssl-dev \
+    libusrsctp-dev \
+    make \
+    pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+
+# Build pinned, SHA256-verified libjuice (not packaged in bookworm-slim) into /usr/local.
+RUN curl -fsSL --retry 2 "https://github.com/paullouisageneau/libjuice/archive/refs/tags/v${LIBJUICE_VERSION}.tar.gz" -o /tmp/libjuice.tgz && \
+    echo "${LIBJUICE_SHA256}  /tmp/libjuice.tgz" | sha256sum -c - && \
+    tar -xzf /tmp/libjuice.tgz -C /tmp && \
+    cmake -S "/tmp/libjuice-${LIBJUICE_VERSION}" \
+      -B /tmp/libjuice-build \
+      -DCMAKE_C_COMPILER=/usr/bin/clang-16 \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_INSTALL_PREFIX=/usr/local \
+      -DCMAKE_INSTALL_LIBDIR=lib \
+      -DNO_TESTS=ON && \
+    cmake --build /tmp/libjuice-build -j"${BLOOD_JOBS}" && \
+    cmake --install /tmp/libjuice-build && \
+    ldconfig && \
+    rm -rf /tmp/libjuice*
+
+# Download and SHA256-verify pinned Blood v0.0.26 compiler.
+RUN arch="${TARGETARCH:-$(dpkg --print-architecture)}"; \
+    case "${arch}" in \
+      amd64) \
+        BLOOD_ASSET="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"; \
+        BLOOD_SHA256="48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6"; \
+        ;; \
+      arm64) \
+        BLOOD_ASSET="blood-${BLOOD_VERSION}-linux-arm64.tar.gz"; \
+        BLOOD_SHA256="5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870"; \
+        ;; \
+      *) \
+        echo "Unsupported builder arch: ${arch}" >&2; exit 1; \
+        ;; \
+    esac; \
+    mkdir -p /opt/blood; \
+    curl -fsSL --retry 2 "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${BLOOD_ASSET}" -o /tmp/blood.tgz; \
+    echo "${BLOOD_SHA256}  /tmp/blood.tgz" | sha256sum -c -; \
+    tar -xzf /tmp/blood.tgz -C /opt/blood; \
+    rm -f /tmp/blood.tgz
+
+ENV PATH="/opt/blood:${PATH}"
+ENV BLOOD_CC=/usr/bin/clang-16
+ENV BLOOD_JOBS="${BLOOD_JOBS}"
+
+WORKDIR /src
+COPY *.blood /src/
+COPY runtime/ /src/runtime/
+
+RUN blood check && \
+    blood lint && \
+    blood test --offline --engine vm -k 'bloodkit.' && \
+    blood test --offline --engine native && \
+    mkdir -p /out && \
+    blood build bloodkit_runtime.main --offline --release -o /out/bloodkit-host && \
+    /out/bloodkit-host --self-check && \
+    /out/bloodkit-host --smoke
+
+FROM debian:bookworm-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    libsrtp2-1 \
+    libssl3 \
+    libusrsctp2 \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /usr/local/lib/libjuice* /usr/local/lib/
+RUN ldconfig
+
+COPY --from=builder /out/bloodkit-host /bloodkit-host
+COPY LICENSE NOTICE /
+
+USER 65534:65534
+ENTRYPOINT ["/bloodkit-host"]

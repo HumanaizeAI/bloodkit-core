@@ -1,0 +1,127 @@
+// RFC 3550 RTP framing with the RFC 5285 one-byte playout-delay extension.
+// RTCP is not parsed here: its packet types fail the payload-type check.
+namespace bloodkit_runtime
+
+pub fn opus_payload_type() -> u8 { 111 }
+
+pub fn red_payload_type() -> u8 { 63 }
+
+// Extension id assumed when the caller has no negotiated SDP extmap id.
+pub fn default_playout_ext_id() -> u8 { 5 }
+
+pub fn parse_rtp(raw: [u8]) -> Option<RtpFrame> {
+    parse_rtp_with_ext_id(raw, default_playout_ext_id())
+}
+
+// Parse using the negotiated playout-delay extmap id. CSRCs, other extensions
+// and padding are skipped. Only the Opus and RED payload types are accepted.
+pub fn parse_rtp_with_ext_id(raw: [u8], playout_ext_id: u8) -> Option<RtpFrame> {
+    if raw.len() < 12 || raw[0] / 64 != 2 { return .None }
+    let payload_type = raw[1] & 127
+    if payload_type != opus_payload_type() && payload_type != red_payload_type() { return .None }
+    let codec: AudioCodec = if payload_type == red_payload_type() { .Red } else { .Opus }
+
+    let start = 12 + (raw[0] & 15).to_u64() * 4
+    if raw.len() < start { return .None }
+    let delay: Option<bloodkit.Delay> = .None
+    if (raw[0] & 16) != 0 {
+        if raw.len() - start < 4 { return .None }
+        let profile = read_be(raw[start..start + 2])
+        let size = read_be(raw[start + 2..start + 4]) * 4
+        start += 4
+        if raw.len() - start < size { return .None }
+        if profile == 0xBEDE {
+            delay = find_playout_delay(raw[start..start + size], playout_ext_id)
+        }
+        start += size
+    }
+
+    let end = raw.len()
+    if (raw[0] & 32) != 0 {
+        let padding = raw[end - 1].to_u64()
+        if padding == 0 || padding > end - start { return .None }
+        end -= padding
+    }
+
+    let low: Option<u16> = .None
+    let high: Option<u16> = .None
+    if delay is .Some(d) {
+        low = .Some(d.min_ms)
+        high = .Some(d.max_ms)
+    }
+    .Some(RtpFrame {
+        payload_type: payload_type,
+        sequence_number: read_be(raw[2..4]).to_u16(),
+        timestamp: read_be(raw[4..8]).to_u32(),
+        ssrc: read_be(raw[8..12]).to_u32(),
+        marker: raw[1] >= 128,
+        codec: codec,
+        payload: raw[start..end].to_vec(),
+        playout_delay_min_ms: low,
+        playout_delay_max_ms: high,
+    })
+}
+
+// Serialize one frame. Extension id 0 means "not negotiated" and omits the
+// playout delay. Fails on a wide payload type, a half-specified or
+// unrepresentable delay, or an id outside the one-byte range 1..14.
+pub fn marshal_rtp(frame: RtpFrame, playout_ext_id: u8) -> Option<Vec<u8>> {
+    if frame.payload_type > 127 { return .None }
+    let extension: Option<[u8; 3]> = .None
+    if playout_ext_id != 0 {
+        match (frame.playout_delay_min_ms, frame.playout_delay_max_ms) {
+            (.Some(low), .Some(high)) => {
+                if playout_ext_id > 14 { return .None }
+                let .Some(packed) = bloodkit.pack_delay(bloodkit.Delay { min_ms: low, max_ms: high }) else {
+                    return .None
+                }
+                extension = .Some(packed)
+            },
+            (.None, .None) => {},
+            _ => { return .None },
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(20 + frame.payload.len())
+    out.push_byte(if extension is .Some(_) { 0x90u8 } else { 0x80u8 })
+    out.push_byte(if frame.marker { frame.payload_type + 128 } else { frame.payload_type })
+    out.push_u16_be(frame.sequence_number)
+    out.push_u32_be(frame.timestamp)
+    out.push_u32_be(frame.ssrc)
+    if extension is .Some(packed) {
+        out.push_u16_be(0xBEDE)
+        out.push_u16_be(1)
+        out.push_byte(playout_ext_id * 16 + 2)
+        out.push_bytes(packed)
+    }
+    out.push_bytes(frame.payload)
+    .Some(out.into_vec())
+}
+
+priv fn read_be(raw: [u8]) -> u64 {
+    let value = 0u64
+    for byte in raw {
+        value = value * 256 + byte.to_u64()
+    }
+    value
+}
+
+// Never guess by length: abs-send-time is also three bytes.
+priv fn find_playout_delay(extension: [u8], wanted: u8) -> Option<bloodkit.Delay> {
+    if wanted == 0 || wanted > 14 { return .None }
+    let at = 0u64
+    while at < extension.len() {
+        if extension[at] == 0 {
+            at += 1
+        } else {
+            let id = extension[at] / 16
+            let size = (extension[at] % 16).to_u64() + 1
+            if id == 15 || size > extension.len() - at - 1 { return .None }
+            if id == wanted && size == 3 {
+                return bloodkit.unpack_delay(extension[at + 1..at + 4])
+            }
+            at += 1 + size
+        }
+    }
+    .None
+}

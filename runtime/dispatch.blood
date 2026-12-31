@@ -1,0 +1,153 @@
+namespace bloodkit_runtime
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct DispatchMetadata {
+    agent_identity: str,
+    participant_identity: str,
+    @std.Json(default) host: Map<str, str>,
+}
+
+priv fn parse_dispatch_metadata(metadata_json: str) -> Option<DispatchMetadata> {
+    let data = try { std.json.decode<DispatchMetadata>(metadata_json)? } catch {
+        std.json.Bad { .. } => { return .None }
+    }
+    if data.agent_identity.is_empty() || data.participant_identity.is_empty()
+        || data.host.len() > 8 { return .None }
+    for key in data.host.keys_view() {
+        if key.len() > 32 { return .None }
+    }
+    for value in data.host.values_view() {
+        if value.len() > 64 { return .None }
+    }
+    .Some(data)
+}
+
+// A claim reserves a pending offer until the worker accepts or rejects it.
+priv struct Offer {
+    job: DispatchJob,
+    claimed: bool,
+}
+
+priv struct TenantDispatches {
+    agent_names: Vec<str>,
+    next_id: u64,
+    offers: Map<str, Offer>,
+}
+
+pub struct DispatchRegistry {
+    priv tenants: Map<str, TenantDispatches>,
+}
+
+pub fn DispatchRegistry.new(registry: TenantRegistry) -> DispatchRegistry {
+    let tenants: Map<str, TenantDispatches> = Map.new()
+    for config in registry.by_key.values_view() {
+        let agent_names: Vec<str> = [config.agent_name.clone()]
+        if config.secondary_agent_name is .Some(secondary) { agent_names.push(secondary.clone()) }
+        tenants.insert(config.tenant_id.clone(), TenantDispatches {
+            agent_names: agent_names, next_id: 1, offers: Map.new(),
+        })
+    }
+    DispatchRegistry { tenants }
+}
+
+pub struct DispatchRequest {
+    pub tenant_id: str,
+    pub room_name: str,
+    pub agent_name: str,
+    pub metadata_json: str,
+}
+
+pub fn DispatchRegistry.create_dispatch(mut registry: DispatchRegistry, request: DispatchRequest, now_ms: u64) -> Option<DispatchJob> {
+    let DispatchRequest { tenant_id, room_name, agent_name, metadata_json } = request
+    let .Some(tenant) = registry.tenants.get_view(tenant_id) else { return .None }
+    if room_name.is_empty() || agent_name.is_empty() || !tenant.agent_names.contains(agent_name) { return .None }
+    let .Some(metadata) = parse_dispatch_metadata(metadata_json) else { return .None }
+    let id = "AD_$tenant_id-${tenant.next_id}"
+    let job = DispatchJob {
+        dispatch_id: id.clone(), tenant_id: tenant_id.clone(), room_name: room_name.clone(),
+        agent_name: agent_name.clone(), agent_identity: metadata.agent_identity,
+        participant_identity: metadata.participant_identity, metadata_json: metadata_json.clone(),
+        dispatched_at_ms: now_ms, offered_at_ms: 0, state: .Pending,
+    }
+    let _ = registry.tenants.modify(tenant_id) { mut customer =>
+        customer.next_id += 1
+        customer.offers.insert(id.clone(), Offer { job: job.clone(), claimed: false })
+    }
+    .Some(job)
+}
+
+pub fn DispatchRegistry.list_dispatches(registry: DispatchRegistry, tenant_id: str, room_name: str) -> Vec<DispatchJob> {
+    let .Some(tenant) = registry.tenants.get_view(tenant_id) else { return [] }
+    [offer.job.clone() for offer in tenant.offers.values_view() if offer.job.room_name == room_name]
+}
+
+pub fn DispatchRegistry.delete_dispatch(mut registry: DispatchRegistry, tenant_id: str, dispatch_id: str) -> bool {
+    let .Some(i) = registry.tenants.index_of_opt(tenant_id) else { return false }
+    let tenants = registry.tenants.values_view_mut()
+    tenants[i].offers.shift_remove(dispatch_id).is_some()
+}
+
+pub fn DispatchRegistry.claim_pending_job(mut registry: DispatchRegistry, tenant_id: str, agent_name: str) -> Option<DispatchJob> {
+    registry.claim_pending_job_except(tenant_id, agent_name, [])
+}
+
+pub fn DispatchRegistry.claim_pending_job_except(mut registry: DispatchRegistry, tenant_id: str, agent_name: str, skipped: Vec<str>) -> Option<DispatchJob> {
+    let .Some(i) = registry.tenants.index_of_opt(tenant_id) else { return .None }
+    let tenants = registry.tenants.values_view_mut()
+    let offers = tenants[i].offers.values_view_mut()
+    for j in 0..offers.len() {
+        if !offers[j].claimed && offers[j].job.state == .Pending
+            && offers[j].job.agent_name == agent_name && !skipped.contains(offers[j].job.dispatch_id) {
+            offers[j].claimed = true
+            return .Some(offers[j].job.clone())
+        }
+    }
+    .None
+}
+
+fn DispatchRegistry.still_pending(registry: DispatchRegistry, tenant_id: str, id: str) -> bool {
+    let .Some(tenant) = registry.tenants.get_view(tenant_id) else { return false }
+    let .Some(offer) = tenant.offers.get_view(id) else { return false }
+    offer.job.state == .Pending
+}
+
+pub fn DispatchRegistry.release_offer(mut registry: DispatchRegistry, tenant_id: str, dispatch_id: str) -> bool {
+    let .Some(i) = registry.tenants.index_of_opt(tenant_id) else { return false }
+    let tenants = registry.tenants.values_view_mut()
+    let .Some(j) = tenants[i].offers.index_of_opt(dispatch_id) else { return false }
+    let offers = tenants[i].offers.values_view_mut()
+    if !offers[j].claimed || offers[j].job.state != .Pending { return false }
+    offers[j].claimed = false
+    true
+}
+
+priv fn DispatchRegistry.transition(mut registry: DispatchRegistry, tenant_id: str, dispatch_id: str, next: DispatchState) -> bool {
+    let .Some(i) = registry.tenants.index_of_opt(tenant_id) else { return false }
+    let tenants = registry.tenants.values_view_mut()
+    let .Some(j) = tenants[i].offers.index_of_opt(dispatch_id) else { return false }
+    let offers = tenants[i].offers.values_view_mut()
+    let required: DispatchState = if next == .Completed { .Accepted } else { .Pending }
+    if !offers[j].claimed || offers[j].job.state != required { return false }
+    offers[j].job.state = next
+    true
+}
+
+pub fn DispatchRegistry.accept_job(mut registry: DispatchRegistry, tenant_id: str, dispatch_id: str) -> bool {
+    registry.transition(tenant_id, dispatch_id, .Accepted)
+}
+
+pub fn DispatchRegistry.reject_job(mut registry: DispatchRegistry, tenant_id: str, dispatch_id: str) -> bool {
+    registry.transition(tenant_id, dispatch_id, .Rejected)
+}
+
+pub fn DispatchRegistry.complete_job(mut registry: DispatchRegistry, tenant_id: str, dispatch_id: str) -> bool {
+    registry.transition(tenant_id, dispatch_id, .Completed)
+}
+
+pub fn provision_session_with_dispatch(mut rooms: RoomStore, mut dispatches: DispatchRegistry, request: DispatchRequest, now_ms: u64) -> Option<DispatchJob> {
+    if !rooms.create_room(request.tenant_id, request.room_name, default_room_limits(), now_ms) { return .None }
+    let result = dispatches.create_dispatch(request, now_ms)
+    if result.is_none() { let _ = rooms.delete_room(request.tenant_id, request.room_name) }
+    result
+}

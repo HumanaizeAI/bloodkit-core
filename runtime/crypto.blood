@@ -1,0 +1,74 @@
+// Native OpenSSL crypto bridge (no custom cryptographic primitives).
+namespace bloodkit_runtime
+
+pub shareable extern service NativeCrypto {
+    fn hmac_sha256(key: [u8], msg: [u8], mut out: [u8]) -> i32 = "bk_hmac_sha256"
+    fn sha256(msg: [u8], mut out: [u8]) -> i32 = "bk_sha256"
+    fn sha1(msg: [u8], mut out: [u8]) -> i32 = "bk_sha1"
+    fn random_bytes(mut out: [u8]) -> i32 = "bk_random_bytes"
+    fn const_time_eq(a: [u8], b: [u8]) -> i32 = "bk_const_time_eq"
+    fn base64_encode(input: [u8], mut out: [u8]) -> i32 = "bk_base64_encode"
+}
+
+pub fn hmac_sha256_32(key: [u8], msg: [u8]) -> Option<[u8; 32]> needs { NativeCrypto } {
+    let out: [u8; 32] = [0u8; 32]
+    if NativeCrypto.hmac_sha256(key, msg, mut out) != 1 { return .None }
+    .Some(out)
+}
+
+pub fn sha256_32(msg: [u8]) -> Option<[u8; 32]> needs { NativeCrypto } {
+    let out: [u8; 32] = [0u8; 32]
+    if NativeCrypto.sha256(msg, mut out) != 1 { return .None }
+    .Some(out)
+}
+
+pub fn sha1_20(msg: [u8]) -> Option<[u8; 20]> needs { NativeCrypto } {
+    let out: [u8; 20] = [0u8; 20]
+    if NativeCrypto.sha1(msg, mut out) != 1 { return .None }
+    .Some(out)
+}
+
+pub fn ct_eq(a: [u8], b: [u8]) -> bool needs { NativeCrypto } {
+    NativeCrypto.const_time_eq(a, b) == 1
+}
+
+// Compute RFC 6455 Sec-WebSocket-Accept from Sec-WebSocket-Key using OpenSSL SHA-1 + Base64.
+pub fn websocket_accept_key(client_key: str) -> Option<str> needs { NativeCrypto } {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(client_key)
+    buf.push_str("258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+    let .Some(digest) = sha1_20(buf.view_of()) else { return .None }
+    let encoded: [u8; 32] = [0u8; 32]
+    let n = NativeCrypto.base64_encode(digest, mut encoded)
+    if n <= 0 { return .None }
+    let s = try { std.text.from_utf8_slice(encoded[..n.to_u64()])? } catch { std.Malformed { .. } => { return .None } }
+    .Some(s)
+}
+
+test "OpenSSL HMAC-SHA256, SHA-1 WebSocket accept, and constant-time equality" {
+    provide { NativeCrypto } {
+        // RFC 6455 Section 1.3 official test vector
+        let .Some(accept) = websocket_accept_key("dGhlIHNhbXBsZSBub25jZQ==") else {
+            assert false; return
+        }
+        assert accept == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+
+        // RFC 4231 Test Case 2: key="Jefe", data="what do ya want for nothing?"
+        let .Some(mac) = hmac_sha256_32(b"Jefe", b"what do ya want for nothing?") else {
+            assert false; return
+        }
+        let expected: [u8; 32] = [
+            0x5b, 0xdc, 0xc1, 0x46, 0xbf, 0x60, 0x75, 0x4e,
+            0x6a, 0x04, 0x24, 0x26, 0x08, 0x95, 0x75, 0xc7,
+            0x5a, 0x00, 0x3f, 0x08, 0x9d, 0x27, 0x39, 0x83,
+            0x9d, 0xec, 0x58, 0xb9, 0x64, 0xec, 0x38, 0x43,
+        ]
+        assert ct_eq(mac, expected)
+        assert !ct_eq(mac, b"wrong")
+
+        // Verify ABI 2 bloodkit packet library is directly callable from runtime
+        let raw: [u8; 7] = [239, 15, 0, 1, 111, 5, 6]
+        let .Some(p) = bloodkit.find_primary(raw) else { assert false; return }
+        assert p.payload_type == 111 && p.start == 6
+    }
+}

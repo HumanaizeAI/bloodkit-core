@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Offline transport tests.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+# linux-deps.sh installs pinned libjuice outside lld's default library search path.
+grep -Fq '"-L/usr/local/lib"' runtime/package.blood || {
+    echo 'Linux Blood linker must search the libjuice install directory' >&2
+    exit 1
+}
+flags=(-Iruntime/c)
+if [[ $(uname -s) == Darwin && -d /opt/homebrew/include ]]; then
+    flags+=(-I/opt/homebrew/include -L/opt/homebrew/lib)
+elif [[ $(uname -s) == Linux ]]; then
+    flags+=(-L/usr/local/lib)
+fi
+"${BLOOD_CC:-cc}" -Iruntime/c scripts/tests/net_keepalive.c runtime/c/bk_net.c -o "$tmp/net_keepalive"
+"$tmp/net_keepalive"
+"${BLOOD_CC:-cc}" "${flags[@]}" -pthread scripts/tests/ice_tcp.c runtime/c/bk_webrtc.c \
+    -lusrsctp -lsrtp2 -ljuice -lssl -lcrypto -lz -o "$tmp/ice_tcp"
+"$tmp/ice_tcp"
+"${BLOOD_CC:-cc}" "${flags[@]}" -pthread scripts/tests/ice_route.c \
+    -lusrsctp -lsrtp2 -ljuice -lssl -lcrypto -o "$tmp/ice_route"
+"$tmp/ice_route"
+"${BLOOD_CC:-cc}" "${flags[@]}" -pthread scripts/tests/dcep_order.c \
+    -lusrsctp -lsrtp2 -ljuice -lssl -lcrypto -o "$tmp/dcep_order"
+"$tmp/dcep_order"
+"${BLOOD_CC:-cc}" "${flags[@]}" -pthread scripts/tests/dc_lock.c \
+    -lusrsctp -lsrtp2 -ljuice -lssl -lcrypto -lz -o "$tmp/dc_lock"
+"$tmp/dc_lock"
+"${BLOOD_CC:-cc}" "${flags[@]}" -pthread scripts/tests/sctp_teardown.c \
+    -lusrsctp -lsrtp2 -ljuice -lssl -lcrypto -lz -o "$tmp/sctp_teardown"
+"$tmp/sctp_teardown"
+"${BLOOD_CC:-cc}" "${flags[@]}" -pthread scripts/tests/dc_overflow.c \
+    -lusrsctp -lsrtp2 -ljuice -lssl -lcrypto -o "$tmp/dc_overflow"
+"$tmp/dc_overflow"
+"${BLOOD_CC:-cc}" "${flags[@]}" -pthread scripts/tests/ice_tcp_backpressure.c \
+    -lusrsctp -lsrtp2 -ljuice -lssl -lcrypto -o "$tmp/ice_tcp_backpressure"
+"$tmp/ice_tcp_backpressure"

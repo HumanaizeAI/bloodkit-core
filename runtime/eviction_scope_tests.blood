@@ -1,0 +1,29 @@
+namespace bloodkit_runtime
+
+test "duplicate RTC join evicts only the same identity in the same tenant and room" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let clients: Vec<i32> = []
+        let .Some(d) = np_setup(mut clients, 4) else { assert false; return }
+        let t = nk_now_ms()
+        np_join(mut d, 0, "demo", "visitor", "other", t)
+        np_join(mut d, 1, "bravo", "visitor", "call", t)
+        np_join(mut d, 2, "demo", "visitor", "call", t)
+        assert d.host.participants_active == 3
+        for c in d.conns {
+            if c.joined_room { assert !c.closed }
+        }
+        assert d.conns[2].joined_room
+
+        np_join(mut d, 3, "demo", "visitor", "call", t + 1)
+        assert d.conns[2].closed && !d.conns[2].joined_room
+        assert d.conns[3].joined_room && !d.conns[3].closed
+        assert d.conns[0].joined_room && !d.conns[0].closed
+        assert d.conns[1].joined_room && !d.conns[1].closed
+        cleanup_closed_conns(mut d, t + 2)
+        assert d.host.participants_active == 3
+        assert np_members(d, "demo", "other") == ["visitor"]
+        assert np_members(d, "bravo", "call") == ["visitor"]
+        assert np_members(d, "demo", "call") == ["visitor"]
+        nk_close(mut d, clients)
+    }
+}

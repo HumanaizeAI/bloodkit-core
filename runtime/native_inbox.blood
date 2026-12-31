@@ -1,0 +1,133 @@
+// What the visitor sent to an in-process Demo. The daemon keeps one bounded inbox per held job
+// in BloodKitDaemon.native_inboxes, and a provider driver outside this package empties it.
+//
+// An inbox belongs to one session of the job's own visitor. Each step ends by discarding what an
+// ended session left, so read it after step. A job that ended has no inbox.
+namespace bloodkit_runtime
+
+pub struct NativeInbox {
+    pub dispatch_id: str,
+    // The visitor's current session, empty while there is none. A new value is a new session:
+    // open streams and RPCs of the old one will never finish.
+    pub visitor_sid: str,
+    // Do not start greeting the visitor until the speaking track can carry audio.
+    pub can_hear: bool = false,
+    // The voice state in the session's token. Later changes arrive as control messages, and a
+    // reconnect can bring an old token, so use it only for the visitor's first session.
+    pub token_voice_on: bool = true,
+    // To read it, replace it with .Received(NativeBatch {}).
+    pub input: NativeInput,
+}
+
+pub enum NativeInput {
+    // Everything since the last read, which may be nothing.
+    Received(NativeBatch),
+    // A reliable message did not fit. What was waiting is gone too, and the visitor was told to
+    // rejoin. Nothing more is accepted until this is read.
+    Overflowed,
+}
+
+pub struct NativeBatch {
+    // Chat, RPC and control in order, as encoded DataPackets: the bytes an external worker would
+    // get. Their sender and kind come from the transport, not from the visitor's own claims.
+    pub data: Vec<PendingDcMsg> = [],
+    // Microphone audio as Opus. RED is already unpacked, and lost packets it carried recovered.
+    pub audio: Vec<RtpFrame> = [],
+}
+
+// One step reads at most this many packets from a visitor. That is 1.28 s of speech, and
+// anything older is no longer worth answering.
+const MAX_NATIVE_AUDIO: u64 = 64
+const MICROPHONE_SOURCE: u32 = 2
+
+// The seated Demo that may hear this session: only the job's own visitor, in the job's room.
+priv fn native_listener(d: BloodKitDaemon, c: ClientConn) -> Option<NativeDemoJob> {
+    if d.native_demo_jobs.is_empty() || c.closed || !c.proto_mode || c.phase != .RtcWs { return .None }
+    let .Some(claims) = c.claims else { return .None }
+    if claims.grant.agent { return .None }
+    let .Some(active) = d.native_demo_job_for_room(c.tenant_id, c.room_name) else { return .None }
+    if !in_native_room(c, active) || c.identity != active.job.participant_identity { return .None }
+    // A room removal can precede eviction of the visitor's connection.
+    let .Some(room) = d.host.rooms.get_room(c.tenant_id, c.room_name) else { return .None }
+    if !room.participants.contains(c.identity) || !d.native_participant_joined(active) { return .None }
+    .Some(active)
+}
+
+priv fn native_visitor_state(d: BloodKitDaemon, dispatch_id: str) -> (str, bool, bool) {
+    for c in d.conns {
+        if native_listener(d, c) is .Some(active) {
+            if active.job.dispatch_id != dispatch_id { continue }
+            let ready = match native_binding(c, active) {
+                .Some(k) => may_subscribe(c) && c.sub_tracks[k].reported && c.sub_rtc.is_some(),
+                .None => false,
+            }
+            let voice_on = match c.claims { .Some(claims) => claims.voice_attr != .Some("off"), .None => true }
+            return (c.participant_sid.clone(), ready, voice_on)
+        }
+    }
+    ("", false, true)
+}
+
+priv fn native_visitor_sid(d: BloodKitDaemon, dispatch_id: str) -> str {
+    native_visitor_state(d, dispatch_id).0
+}
+
+// The job's inbox, bound to this session. What another session sent is discarded, but an
+// overflow stays until the driver has seen it.
+priv fn native_inbox_slot(mut d: BloodKitDaemon, dispatch_id: str, visitor_sid: str) -> u64 {
+    let .Some(at) = d.native_inboxes.find_index({ b => b.dispatch_id == dispatch_id }) else {
+        d.native_inboxes.push(NativeInbox {
+            dispatch_id: dispatch_id.clone(), visitor_sid: visitor_sid.clone(), input: .Received(NativeBatch {}),
+        })
+        return d.native_inboxes.len() - 1
+    }
+    if d.native_inboxes[at].visitor_sid != visitor_sid {
+        d.native_inboxes[at].visitor_sid = visitor_sid.clone()
+        if d.native_inboxes[at].input is .Received(_) { d.native_inboxes[at].input = .Received(NativeBatch {}) }
+    }
+    at
+}
+
+// Give every held job an inbox bound to its visitor's current session.
+priv fn sync_native_inboxes(mut d: BloodKitDaemon) {
+    let held: Vec<str> = [active.job.dispatch_id.clone() for active in d.native_demo_jobs]
+    for id in held {
+        let (visitor_sid, can_hear, voice_on) = native_visitor_state(d, id)
+        let at = native_inbox_slot(mut d, id, visitor_sid)
+        d.native_inboxes[at].can_hear = can_hear
+        d.native_inboxes[at].token_voice_on = voice_on
+    }
+}
+
+// Keep one routed packet for the driver. False means a reliable one did not fit, so the caller
+// must end the visitor's session.
+priv fn receive_native_data(mut d: BloodKitDaemon, dispatch_id: str, visitor_sid: str, wire: Vec<u8>, reliable: bool) -> bool needs { NativeWebRtc } {
+    let at = native_inbox_slot(mut d, dispatch_id, visitor_sid)
+    match move std.mem.replace(mut d.native_inboxes[at].input, .Overflowed) {
+        .Received(waiting) => {
+            let batch = waiting
+            if !deliver_data(mut batch.data, .None, wire, reliable) { return false }
+            d.native_inboxes[at].input = .Received(batch)
+            true
+        },
+        .Overflowed => !reliable,
+    }
+}
+
+// Keep one frame, dropping the oldest when full. The driver sees the gap in sequence_number.
+// The host cannot associate publisher SSRCs with individual tracks yet. Do not transcribe
+// a session with no track declaration or any source other than the microphone.
+priv fn receive_native_audio(mut d: BloodKitDaemon, dispatch_id: str, visitor: u64, frame: RtpFrame) {
+    if d.conns[visitor].published_tracks.is_empty() { return }
+    for track in d.conns[visitor].published_tracks {
+        if track.source != MICROPHONE_SOURCE { return }
+    }
+    let visitor_sid = d.conns[visitor].participant_sid.clone()
+    let at = native_inbox_slot(mut d, dispatch_id, visitor_sid)
+    if std.mem.replace(mut d.native_inboxes[at].input, .Overflowed) is .Received(waiting) {
+        let batch = waiting
+        if batch.audio.len() >= MAX_NATIVE_AUDIO { let _ = batch.audio.try_remove(0) }
+        batch.audio.push(frame.clone())
+        d.native_inboxes[at].input = .Received(batch)
+    }
+}

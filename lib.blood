@@ -1,0 +1,54 @@
+// Copyright 2023 LiveKit, Inc. Apache-2.0. Ported and modified by Humanaize.
+// livekit v1.13.1 pkg/sfu/rtpextension/playoutdelay/playoutdelay.go
+namespace bloodkit
+
+@derive(Copy)
+pub struct Delay {
+    pub min_ms: u16,
+    pub max_ms: u16,
+}
+
+pub fn clamped_delay(low: u16, high: u16) -> Delay {
+    Delay { min_ms: std.num.min(low, 40950), max_ms: std.num.min(high, 40950) }
+}
+
+pub fn pack_delay(d: Delay) -> Option<[u8; 3]> {
+    let a = d.min_ms / 10
+    let b = d.max_ms / 10
+    if a > 4095 || b > 4095 { return .None }
+    .Some([(a / 16).to_u8(), ((a % 16) * 16 + b / 256).to_u8(), b.to_u8()])
+}
+
+pub fn unpack_delay(raw: [u8]) -> Option<Delay> {
+    if raw.len() < 3 { return .None }
+    let middle = raw[1].to_u16()
+    .Some(Delay {
+        min_ms: (raw[0].to_u16() * 16 + middle / 16) * 10,
+        max_ms: (middle % 16 * 256 + raw[2].to_u16()) * 10,
+    })
+}
+
+test "short frames and overflow" {
+    assert unpack_delay(b"aa") is .None
+    assert pack_delay(Delay { min_ms: 0, max_ms: 40960 }) is .None
+    assert pack_delay(Delay { min_ms: 40960, max_ms: 0 }) is .None
+}
+
+test "shared nibble, precision and clamp" {
+    let d = clamped_delay(109, 65535)
+    assert d.max_ms == 40950
+    let .Some(raw) = pack_delay(d) else { assert false; return }
+    assert raw[0] == 0 && raw[1] == 175 && raw[2] == 255
+    let .Some(decoded) = unpack_delay(raw) else { assert false; return }
+    assert decoded.min_ms == 100 && decoded.max_ms == 40950
+}
+
+test "every 12-bit field value round trips" {
+    for n in 0..4096u64 {
+        let a = (n * 10).to_u16()
+        let d = clamped_delay(a, 40950 - a)
+        let .Some(bytes) = pack_delay(d) else { assert false; return }
+        let .Some(decoded) = unpack_delay(bytes) else { assert false; return }
+        assert decoded.min_ms == d.min_ms && decoded.max_ms == d.max_ms
+    }
+}

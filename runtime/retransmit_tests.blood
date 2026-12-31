@@ -1,0 +1,109 @@
+namespace bloodkit_runtime
+
+priv fn retry_wire(seq: u16, size: u64) -> Vec<u8> {
+    let frame = media(.Opus, seq, 960, Vec.filled<u8>(size - 12, 0xF8u8))
+    let .Some(wire) = marshal_rtp(frame, 0) else { assert false; return [] }
+    wire
+}
+
+test "retransmit isolates subscribers even with identical SSRC and sequence" {
+    let a = new_retransmit_buffer(42)
+    let b = new_retransmit_buffer(42)
+    let wire = retry_wire(9, 15)
+    remember_rtp(mut a, wire, 10)
+    assert take_retransmit(mut b, 42, 9, 11).is_none()
+    let other = retry_wire(9, 16)
+    remember_rtp(mut b, other, 11)
+    let .Some(first) = take_retransmit(mut a, 42, 9, 12) else { assert false; return }
+    let .Some(second) = take_retransmit(mut b, 42, 9, 12) else { assert false; return }
+    assert same_bytes(first, wire) && same_bytes(second, other)
+}
+
+test "retransmit uses the NACK media SSRC and exact outgoing bytes across rollover" {
+    let b = new_retransmit_buffer(42)
+    let frame = media(.Red, 65535, 1920, red_bytes(2))
+    frame.marker = true
+    frame.playout_delay_min_ms = .Some(100)
+    frame.playout_delay_max_ms = .Some(200)
+    let .Some(last) = marshal_rtp(frame, 7) else { assert false; return }
+    remember_rtp(mut b, last, 10)
+    let first = retry_wire(0, 15)
+    remember_rtp(mut b, first, 11)
+    let feedback = marshal_rtcp_nack(RtcpNack {
+        sender_ssrc: 99, media_ssrc: 42, missing_seqs: [65535, 0],
+    })
+    let tracker = RtcpTracker.new(99)
+    let .Some(packets) = tracker.ingest_rtcp(feedback) else { assert false; return }
+    let .Nack { nack } = packets[0] else { assert false; return }
+    assert nack.missing_seqs.len() == 2
+    for seq in nack.missing_seqs {
+        assert take_retransmit(mut b, nack.sender_ssrc, seq, 12).is_none()
+        let .Some(wire) = take_retransmit(mut b, nack.media_ssrc, seq, 12) else { assert false; return }
+        if seq == 65535 { assert same_bytes(wire, last) } else { assert same_bytes(wire, first) }
+    }
+}
+
+test "retransmit evicts beyond 64 sequences and accepts in-window repairs" {
+    let b = new_retransmit_buffer(42)
+    for i in 0..65 {
+        remember_rtp(mut b, retry_wire(i.to_u16(), 15), i)
+    }
+    assert take_retransmit(mut b, 42, 0, 70).is_none()
+    assert take_retransmit(mut b, 42, 1, 70).is_some()
+    remember_rtp(mut b, retry_wire(0, 15), 71)
+    assert take_retransmit(mut b, 42, 64, 72).is_some()
+    remember_rtp(mut b, retry_wire(130, 15), 73)
+    assert take_retransmit(mut b, 42, 64, 74).is_none()
+    assert take_retransmit(mut b, 42, 129, 74).is_none()
+    remember_rtp(mut b, retry_wire(129, 15), 75)
+    assert take_retransmit(mut b, 42, 129, 76).is_some()
+}
+
+test "retransmit never serves a previous cycle when sequence numbers repeat after gaps" {
+    let b = new_retransmit_buffer(42)
+    remember_rtp(mut b, retry_wire(0, 15), 1)
+    remember_rtp(mut b, retry_wire(30001, 15), 2)
+    remember_rtp(mut b, retry_wire(60001, 15), 3)
+    remember_rtp(mut b, retry_wire(1, 15), 4)
+    assert take_retransmit(mut b, 42, 0, 5).is_none()
+    let current = retry_wire(0, 16)
+    remember_rtp(mut b, current, 6)
+    let .Some(retry) = take_retransmit(mut b, 42, 0, 7) else { assert false; return }
+    assert same_bytes(retry, current)
+}
+
+test "retransmit rejects wrong streams, short headers, invalid versions and oversize packets" {
+    let b = new_retransmit_buffer(42)
+    let wrong = retry_wire(4, 15)
+    wrong[11] = 43
+    remember_rtp(mut b, wrong, 1)
+    let bad = retry_wire(5, 15)
+    bad[0] = 0
+    remember_rtp(mut b, bad, 2)
+    remember_rtp(mut b, [], 3)
+    remember_rtp(mut b, wrong[0..11], 3)
+    remember_rtp(mut b, retry_wire(6, 1501), 4)
+    remember_rtp(mut b, retry_wire(7, 1500), 5)
+    assert take_retransmit(mut b, 42, 4, 6).is_none()
+    assert take_retransmit(mut b, 43, 4, 6).is_none()
+    assert take_retransmit(mut b, 42, 5, 6).is_none()
+    assert take_retransmit(mut b, 42, 6, 6).is_none()
+    let .Some(wire) = take_retransmit(mut b, 42, 7, 6) else { assert false; return }
+    assert wire.len() == 1500
+}
+
+test "retransmit duplicates cannot replace plaintext or refresh retry and expiry limits" {
+    let b = new_retransmit_buffer(42)
+    let wire = retry_wire(10, 15)
+    remember_rtp(mut b, wire, 100)
+    assert take_retransmit(mut b, 42, 10, 99).is_none()
+    assert take_retransmit(mut b, 42, 10, 100).is_some()
+    remember_rtp(mut b, retry_wire(10, 16), 200)
+    let .Some(retry) = take_retransmit(mut b, 42, 10, 201) else { assert false; return }
+    assert same_bytes(wire, retry)
+    assert take_retransmit(mut b, 42, 10, 202).is_none()
+    remember_rtp(mut b, retry_wire(11, 15), 300)
+    remember_rtp(mut b, retry_wire(11, 15), 900)
+    assert take_retransmit(mut b, 42, 11, 1299).is_some()
+    assert take_retransmit(mut b, 42, 11, 1300).is_none()
+}

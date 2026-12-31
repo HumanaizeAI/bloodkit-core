@@ -1,0 +1,144 @@
+// Deterministic tests for workers that stay connected but never answer an offer.
+// Every deadline uses an injected clock. Helpers come from recovery_retransmit_tests.blood.
+namespace bloodkit_runtime
+
+priv fn ot_create_job(mut d: BloodKitDaemon, room: str, now_ms: u64) -> str {
+    assert d.host.rooms.create_room("rec", room, default_room_limits(), now_ms)
+    let job = d.host.dispatches.create_dispatch(DispatchRequest {
+        tenant_id: "rec", room_name: room.clone(), agent_name: "demo-frontdesk-preview",
+        metadata_json: r#"{"agentIdentity":"agent","participantIdentity":"visitor"}"#,
+    }, now_ms)
+    let .Some(created) = job else { assert false; return "" }
+    created.dispatch_id
+}
+
+priv fn ot_answer(mut d: BloodKitDaemon, idx: u64, id: str, available: bool, now_ms: u64) needs { NativeCrypto, NativeNet } {
+    let wire = encode_worker_message(.Availability(LkAvailabilityResp {
+        job_id: id.clone(), available: available, participant_identity: "agent",
+    }))
+    handle_agent_proto_message(mut d, idx, wire.view_of(), now_ms)
+}
+
+priv fn ot_state(d: BloodKitDaemon, room: str) -> DispatchState {
+    d.host.dispatches.list_dispatches("rec", room)[0].state
+}
+
+priv fn ot_close(mut d: BloodKitDaemon, clients: Vec<i32>) needs { NativeWebRtc, NativeNet } {
+    d.close_all()
+    NativeNet.close(d.listen_fd)
+    for fd in clients { NativeNet.close(fd) }
+}
+
+test "offer timeout: a silent worker gives way to the standby and its late answers change nothing" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let .Some(d) = rr_test_daemon() else { assert false; return }
+        let clients: Vec<i32> = [
+            rr_attach_conn(mut d, rr_worker_claims("silent"), .AgentWs),
+            rr_attach_conn(mut d, rr_worker_claims("standby"), .AgentWs),
+        ]
+        let t = 1_700_000_000_000u64
+        let id = ot_create_job(mut d, "room", t)
+
+        pump_webrtc_and_agents(mut d, t)
+        pump_webrtc_and_agents(mut d, t + offer_timeout_ms() - 1)
+        assert d.conns[0].pending_offers.len() == 1 && d.conns[1].pending_offers.is_empty()
+
+        // The silent worker is scanned first, so it must not win its own job back.
+        pump_webrtc_and_agents(mut d, t + offer_timeout_ms())
+        assert d.conns[0].pending_offers.is_empty() && d.conns[1].pending_offers.len() == 1
+        assert d.conns[1].pending_offers[0].dispatch_id == id
+
+        ot_answer(mut d, 0, id, false, t + 5001)
+        assert ot_state(d, "room") == .Pending
+        ot_answer(mut d, 0, id, true, t + 5002)
+        pump_webrtc_and_agents(mut d, t + 5003)
+        assert ot_state(d, "room") == .Pending
+        assert d.conns[0].active_jobs.is_empty() && d.conns[0].pending_offers.is_empty()
+
+        ot_answer(mut d, 1, id, true, t + 5004)
+        ot_answer(mut d, 0, id, true, t + 5005)
+        pump_webrtc_and_agents(mut d, t + 600_000)
+        assert ot_state(d, "room") == .Accepted
+        assert d.conns[0].active_jobs.is_empty() && d.conns[0].pending_offers.is_empty()
+        assert d.conns[1].active_jobs.len() == 1 && d.conns[1].pending_offers.is_empty()
+        ot_close(mut d, clients)
+    }
+}
+
+test "offer timeout: accepted jobs survive while each unanswered offer keeps its own deadline" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let .Some(d) = rr_test_daemon() else { assert false; return }
+        let clients: Vec<i32> = [
+            rr_attach_conn(mut d, rr_worker_claims("worker"), .AgentWs),
+            rr_attach_conn(mut d, rr_worker_claims("standby"), .AgentWs),
+        ]
+        d.conns[1].agent_full = true
+        let t = 1_700_000_000_000u64
+        let accepted = ot_create_job(mut d, "accepted", t)
+        pump_webrtc_and_agents(mut d, t)
+        let early = ot_create_job(mut d, "early", t + 1000)
+        pump_webrtc_and_agents(mut d, t + 1000)
+        let late = ot_create_job(mut d, "late", t + 2000)
+        pump_webrtc_and_agents(mut d, t + 2000)
+        assert d.conns[0].pending_offers.len() == 3
+
+        // An answer read in the same step as the deadline still counts: reads come before the pump.
+        ot_answer(mut d, 0, accepted, true, t + 5000)
+        // A clock that steps back must neither trap nor expire anything.
+        pump_webrtc_and_agents(mut d, t - 1)
+        assert d.conns[0].pending_offers.len() == 2
+
+        d.conns[1].agent_full = false
+        pump_webrtc_and_agents(mut d, t + 6000)
+        assert d.conns[1].pending_offers.len() == 1 && d.conns[1].pending_offers[0].dispatch_id == early
+        assert d.conns[0].pending_offers.len() == 1 && d.conns[0].pending_offers[0].dispatch_id == late
+        pump_webrtc_and_agents(mut d, t + 7000)
+        assert d.conns[1].pending_offers.len() == 2 && d.conns[1].pending_offers[1].dispatch_id == late
+        assert d.conns[0].pending_offers.is_empty()
+        assert d.conns[0].active_jobs.len() == 1 && d.conns[0].active_jobs[0].dispatch_id == accepted
+        assert ot_state(d, "accepted") == .Accepted
+        ot_close(mut d, clients)
+    }
+}
+
+test "offer timeout: a lone slow worker is offered the job again only after it answers" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let .Some(d) = rr_test_daemon() else { assert false; return }
+        let clients: Vec<i32> = [rr_attach_conn(mut d, rr_worker_claims("slow"), .AgentWs)]
+        let t = 1_700_000_000_000u64
+        let id = ot_create_job(mut d, "room", t)
+        pump_webrtc_and_agents(mut d, t)
+        pump_webrtc_and_agents(mut d, t + 5000)
+        pump_webrtc_and_agents(mut d, t + 5001)
+        assert d.conns[0].pending_offers.is_empty()
+
+        ot_answer(mut d, 0, id, true, t + 6000)
+        assert d.conns[0].active_jobs.is_empty() && ot_state(d, "room") == .Pending
+        pump_webrtc_and_agents(mut d, t + 6001)
+        assert d.conns[0].pending_offers.len() == 1
+        ot_answer(mut d, 0, id, true, t + 6002)
+        assert d.conns[0].active_jobs.len() == 1 && ot_state(d, "room") == .Accepted
+        ot_close(mut d, clients)
+    }
+}
+
+test "a busy worker yields the offer to a standby without crossing agents" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let .Some(d) = rr_test_daemon() else { assert false; return }
+        let clients: Vec<i32> = [
+            rr_attach_conn(mut d, rr_worker_claims("busy"), .AgentWs),
+            rr_attach_conn(mut d, rr_worker_claims("standby"), .AgentWs),
+        ]
+        let t = 1_700_000_000_000u64
+        let id = ot_create_job(mut d, "room", t)
+        pump_webrtc_and_agents(mut d, t)
+        ot_answer(mut d, 0, id, false, t + 1)
+        pump_webrtc_and_agents(mut d, t + 2)
+        assert d.conns[0].pending_offers.is_empty()
+        assert d.conns[1].pending_offers.len() == 1
+        ot_answer(mut d, 1, id, true, t + 3)
+        assert ot_state(d, "room") == .Accepted
+        assert d.conns[0].active_jobs.is_empty() && d.conns[1].active_jobs.len() == 1
+        ot_close(mut d, clients)
+    }
+}

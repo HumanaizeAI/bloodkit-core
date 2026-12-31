@@ -1,0 +1,10 @@
+**
+!/*.blood
+!/LICENSE
+!/NOTICE
+!/runtime/
+!/runtime/*.blood
+!/runtime/c/
+!/runtime/c/*.c
+!/runtime/c/*.h
+!/runtime/Dockerfile.native

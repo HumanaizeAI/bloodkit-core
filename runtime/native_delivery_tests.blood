@@ -1,0 +1,400 @@
+// Offline tests for what the in-process Demo sends its visitor. The visitor's end is a real
+// DTLS, SRTP and SCTP peer joined to the host in memory, and every clock is injected.
+namespace bloodkit_runtime
+
+priv struct NdCall {
+    d: BloodKitDaemon,
+    active: NativeDemoJob,
+    clients: Vec<i32>,
+}
+
+// The visitor is connection 0 and has been offered Demo's track. Connection 1 is a bystander
+// in the same room, and connection 2 has the visitor's name in another tenant.
+priv fn nd_call() -> Option<NdCall> needs { NativeCrypto, NativeWebRtc, NativeNet } {
+    let clients: Vec<i32> = []
+    let .Some(d) = np_setup(mut clients, 3) else { return .None }
+    let t = nk_now_ms()
+    let limits = RoomLimits { empty_timeout_s: 60, departure_timeout_s: 20, max_participants: 3 }
+    if !d.host.rooms.create_room("demo", "call", limits, t) { return .None }
+    let _ = nk_create_dispatch(mut d, "demo", "call", "demo-frontdesk-preview", "visitor", t)
+    np_tick(mut d, t)
+    let .Some(active) = d.native_demo_job_for_room("demo", "call") else { return .None }
+    np_join(mut d, 0, "demo", "visitor", "call", t)
+    np_join(mut d, 1, "demo", "bystander", "call", t)
+    np_join(mut d, 2, "bravo", "visitor", "call", t)
+    for idx in 0u64..3 { ks_request(mut d, idx, ks_answer([], "recvonly")) }
+    np_tick(mut d, t)
+    if !d.native_participant_joined(active) { return .None }
+    .Some(NdCall { d, active, clients })
+}
+
+// Demo's track, accepted as Opus alone, or as RED with playout delay under extension 6.
+priv fn nd_accept(mut d: BloodKitDaemon, idx: u64, red: bool) needs { NativeWebRtc, NativeNet } {
+    let mid = d.conns[idx].sub_tracks[0].mid.clone()
+    let .Answer(answer) = ks_answer([mid], "recvonly") else { assert false; return }
+    if red {
+        answer.sdp = "${answer.sdp}a=rtpmap:63 red/48000/2\r\na=extmap:6 http://www.webrtc.org/experiments/rtp-hdrext/playout-delay\r\n"
+    }
+    ks_request(mut d, idx, .Answer(answer))
+}
+
+// Connect a visitor's subscriber transport and open the host's two data channels on it.
+priv fn nd_connect(mut d: BloodKitDaemon, idx: u64) -> Option<WebRtcSession> needs { NativeWebRtc, NativeNet } {
+    let .Some(peer) = ks_connect_subscriber(mut d, idx) else { return .None }
+    let .Some(server) = d.conns[idx].sub_rtc else { return .None }
+    for _ in 0..8 { ks_shuttle(server, peer) }
+    if !server.open_datachannel("_reliable", true) || !server.open_datachannel("_lossy", false) { return .None }
+    for _ in 0..64 {
+        ks_shuttle(server, peer)
+        if (server.dc_state() & 7) == 7 && (peer.dc_state() & 7) == 7 { break }
+    }
+    if (server.dc_state() & 7) != 7 || (peer.dc_state() & 7) != 7 { return .None }
+    np_tick(mut d, nk_now_ms())
+    .Some(peer)
+}
+
+priv fn nd_read_data(d: BloodKitDaemon, idx: u64, peer: WebRtcSession) -> Vec<(LkDataPacket, bool)> needs { NativeWebRtc } {
+    let got: Vec<(LkDataPacket, bool)> = []
+    let .Some(server) = d.conns[idx].sub_rtc else { return got }
+    for _ in 0..16 { ks_shuttle(server, peer) }
+    while peer.recv_dc() is .Some((raw, reliable)) {
+        let .Some(packet) = decode_data_packet(raw.view_of()) else { assert false; return got }
+        got.push((packet, reliable))
+    }
+    got
+}
+
+priv fn nd_read_rtp(d: BloodKitDaemon, idx: u64, peer: WebRtcSession) -> Vec<Vec<u8>> needs { NativeWebRtc } {
+    let got: Vec<Vec<u8>> = []
+    let .Some(server) = d.conns[idx].sub_rtc else { return got }
+    ks_shuttle(server, peer)
+    while peer.recv_rtp() is .Some(raw) { got.push(raw) }
+    got
+}
+
+priv fn nd_chat(text: str, epoch: u64) -> LkDataPacket {
+    LkDataPacket {
+        participant_identity: "guide-call",
+        destination_identities: ["visitor"],
+        user: .Some(LkUserPacket {
+            payload: std.bytes.of_str("{\"role\":\"assistant\",\"epoch\":$epoch,\"text\":\"$text\"}"),
+            topic: "lk.chat",
+            participant_identity: "guide-call",
+            destination_identities: ["visitor"],
+        }),
+    }
+}
+
+priv fn nd_raw(identity: str, field: u32, body: Vec<u8>) -> LkDataPacket {
+    LkDataPacket {
+        participant_identity: identity.clone(), destination_identities: ["visitor"],
+        raw_oneof_field: field, raw_oneof_bytes: body.clone(),
+    }
+}
+
+priv fn nd_frame(active: NativeDemoJob, seq: u16) -> RtpFrame {
+    let ssrc = match native_speaking_track(active) { .Some(track) => track.ssrc, .None => 0u32 }
+    RtpFrame {
+        payload_type: opus_payload_type(), sequence_number: seq, timestamp: seq.to_u32() * 960u32, ssrc,
+        marker: false, codec: .Opus, payload: [0xf8u8, seq.to_u8(), 0xfeu8],
+        playout_delay_min_ms: .Some(20u16), playout_delay_max_ms: .Some(200u16),
+    }
+}
+
+priv fn nd_cancel(mut d: BloodKitDaemon, epoch: u64) -> bool {
+    d.host.rooms.route_data(DataPacket {
+        tenant_id: "demo", room_name: "call", sender_identity: "visitor", topic: "concierge.cancel",
+        payload: [], reliable: true, epoch,
+    }).is_some()
+}
+
+test "native delivery: chat, transcript and RPC reach only the visitor, in order and under Demo's sid" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let .Some(NdCall { d, active, clients }) = nd_call() else { assert false; return }
+        let speech = ks_header(["lk.transcription"])
+
+        // Sent before the data channel opens, so the host must keep it.
+        assert d.deliver_native_data(active, nd_chat("first", 0), 0) == .Sent
+        assert d.conns[0].pending_dc_out.len() == 1
+        let .Some(peer) = nd_connect(mut d, 0) else { assert false; return }
+        assert d.conns[0].pending_dc_out.is_empty()
+
+        assert d.deliver_native_data(active, nd_raw("visitor", 13u32, speech), 0) == .Sent
+        assert d.deliver_native_data(active, nd_raw("guide-call", 14u32, [1u8, 2u8]), 0) == .Sent
+        let rpc = nd_raw("", 10u32, [10u8, 1u8, 120u8])
+        rpc.sequence = 9u32
+        assert d.deliver_native_data(active, rpc, 0) == .Sent
+        let got = nd_read_data(d, 0, peer)
+        assert got.len() == 4
+        for item in got {
+            assert item.1 && item.0.kind == 0
+            assert item.0.participant_sid == active.participant_sid
+            assert item.0.destination_identities == ["visitor"]
+        }
+        let .Some(user) = got[0].0.user else { assert false; return }
+        assert user.topic == "lk.chat" && user.participant_sid == active.participant_sid
+        assert user.participant_identity == "guide-call" && got[0].0.participant_identity == "guide-call"
+        assert got[1].0.participant_identity == "visitor" && got[1].0.raw_oneof_field == 13u32
+        assert got[2].0.participant_identity == "guide-call" && got[2].0.raw_oneof_bytes == [1u8, 2u8]
+        assert got[3].0.participant_identity == "guide-call" && got[3].0.raw_oneof_field == 10u32
+        assert got[3].0.sequence == 9u32
+
+        // kind 1 takes the lossy channel.
+        let lossy = nd_chat("typing", 0)
+        lossy.kind = 1u32
+        assert d.deliver_native_data(active, lossy, 0) == .Sent
+        let loose = nd_read_data(d, 0, peer)
+        assert loose.len() == 1 && !loose[0].1 && loose[0].0.kind == 1u32
+
+        assert d.conns[1].pending_dc_out.is_empty() && d.conns[2].pending_dc_out.is_empty()
+        peer.close()
+        nk_close(mut d, clients)
+    }
+}
+
+test "native delivery: speech uses the offered SSRC, is counted, and is repeated on a NACK" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let .Some(NdCall { d, active, clients }) = nd_call() else { assert false; return }
+        let t = nk_now_ms()
+        let .Some(track) = native_speaking_track(active) else { assert false; return }
+        // The bystander can hear Demo's track too, but this isn't its call.
+        for idx in 0u64..2 { nd_accept(mut d, idx, false) }
+        let .Some(peer) = nd_connect(mut d, 0) else { assert false; return }
+        let .Some(other) = nd_connect(mut d, 1) else { assert false; return }
+
+        let .Some(server) = d.conns[0].sub_rtc else { assert false; return }
+        assert d.deliver_native_audio(active, nd_frame(active, 65534u16), 0, t) == .Sent
+        let got = nd_read_rtp(d, 0, peer)
+        assert d.deliver_native_audio(active, nd_frame(active, 65535u16), 0, t) == .Sent
+        assert server.pop_outbound().is_some() // Lost on the way.
+        assert d.deliver_native_audio(active, nd_frame(active, 0u16), 0, t) == .Sent
+        assert d.host.srtp_packets_protected == 3
+        for raw in nd_read_rtp(d, 0, peer) { got.push(raw.clone()) }
+        assert got.len() == 2
+        // No playout extension was negotiated, so the header has none.
+        assert got[0][0] == 0x80u8
+        let .Some(first) = parse_rtp(got[0].view_of()) else { assert false; return }
+        assert first.ssrc == track.ssrc && first.sequence_number == 65534u16
+        assert first.payload_type == 111u8 && first.payload == [0xf8u8, 0xfeu8, 0xfeu8]
+        assert nd_read_rtp(d, 1, other).is_empty()
+
+        // A repeat goes nowhere, and isn't counted.
+        assert d.deliver_native_audio(active, nd_frame(active, 0u16), 0, t) == .Refused
+        assert d.host.srtp_packets_protected == 3
+
+        let nack = marshal_rtcp_nack(RtcpNack { sender_ssrc: 1u32, media_ssrc: track.ssrc, missing_seqs: [65535u16] })
+        assert peer.send_rtcp(nack.view_of()).is_some()
+        ks_shuttle(server, peer)
+        np_tick(mut d, t + 40)
+        let again = nd_read_rtp(d, 0, peer)
+        assert again.len() == 1
+        let .Some(repair) = parse_rtp(again[0].view_of()) else { assert false; return }
+        assert repair.ssrc == track.ssrc && repair.sequence_number == 65535u16
+        assert repair.payload == [0xf8u8, 0xffu8, 0xfeu8] && d.host.srtp_packets_protected == 4
+        peer.close()
+        other.close()
+        nk_close(mut d, clients)
+    }
+}
+
+test "native delivery: a visitor that took RED gets RED with its own playout-delay extension" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let .Some(NdCall { d, active, clients }) = nd_call() else { assert false; return }
+        let .Some(track) = native_speaking_track(active) else { assert false; return }
+        nd_accept(mut d, 0, true)
+        let .Some(peer) = nd_connect(mut d, 0) else { assert false; return }
+        for seq in [1u16, 2u16] {
+            assert d.deliver_native_audio(active, nd_frame(active, seq), 0, nk_now_ms()) == .Sent
+        }
+        let got = nd_read_rtp(d, 0, peer)
+        assert got.len() == 2
+        let .Some(second) = parse_rtp_with_ext_id(got[1].view_of(), 6u8) else { assert false; return }
+        assert second.codec == .Red && second.ssrc == track.ssrc && second.sequence_number == 2u16
+        assert second.playout_delay_min_ms == .Some(20u16) && second.playout_delay_max_ms == .Some(200u16)
+        let .Some(primary) = bloodkit.find_primary(second.payload.view_of()) else { assert false; return }
+        assert second.payload[primary.start..].to_vec() == [0xf8u8, 2u8, 0xfeu8]
+        // The frame before it rides along as redundancy.
+        assert second.payload.len() == 4 + 1 + 3 + 3
+        assert d.host.metrics_snapshot().red_encode == 1
+        peer.close()
+        nk_close(mut d, clients)
+    }
+}
+
+test "native delivery: a cancelled epoch is silent, but its open text stream can still end" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let .Some(NdCall { d, active, clients }) = nd_call() else { assert false; return }
+        let t = nk_now_ms()
+        nd_accept(mut d, 0, false)
+        let .Some(peer) = nd_connect(mut d, 0) else { assert false; return }
+        assert d.deliver_native_audio(active, nd_frame(active, 1u16), 4, t) == .Sent
+        assert nd_cancel(mut d, 4)
+
+        assert d.deliver_native_audio(active, nd_frame(active, 2u16), 4, t) == .Cancelled
+        // The payload's own epoch counts even if the caller gives none, and the two must agree.
+        assert d.deliver_native_data(active, nd_chat("late", 4), 0) == .Cancelled
+        assert d.deliver_native_data(active, nd_chat("mixed", 4), 5) == .Refused
+        for field in [10u32, 13u32, 14u32] {
+            assert d.deliver_native_data(active, nd_raw("", field, [1u8]), 3) == .Cancelled
+        }
+        assert nd_read_data(d, 0, peer).is_empty() && nd_read_rtp(d, 0, peer).len() == 1
+
+        assert d.deliver_native_data(active, nd_raw("", 15u32, [1u8]), 4) == .Sent
+        assert d.deliver_native_data(active, nd_chat("next", 5), 5) == .Sent
+        assert d.deliver_native_audio(active, nd_frame(active, 3u16), 5, t) == .Sent
+        assert nd_read_data(d, 0, peer).len() == 2 && nd_read_rtp(d, 0, peer).len() == 1
+        peer.close()
+        nk_close(mut d, clients)
+    }
+}
+
+test "native delivery: another job, tenant, room, visitor or sender gets nothing through" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let .Some(NdCall { d, active, clients }) = nd_call() else { assert false; return }
+        let t = nk_now_ms()
+        nd_accept(mut d, 0, false)
+        let .Some(peer) = nd_connect(mut d, 0) else { assert false; return }
+
+        let forged: Vec<NativeDemoJob> = []
+        for _ in 0..6 { forged.push(active.clone()) }
+        forged[0].job.tenant_id = "bravo"
+        forged[1].job.room_name = "other"
+        forged[2].job.participant_identity = "bystander"
+        forged[3].job.agent_identity = "bystander"
+        forged[4].job.dispatch_id = "AD_demo-99"
+        forged[5].participant_sid = "PA_99"
+        for job in forged {
+            assert d.deliver_native_data(job, nd_chat("x", 0), 0) == .NotHeld
+            assert d.deliver_native_audio(job, nd_frame(job, 1u16), 0, t) == .NotHeld
+        }
+
+        let bad: Vec<LkDataPacket> = []
+        for _ in 0..9 { bad.push(nd_chat("x", 0)) }
+        bad[0].participant_identity = "visitor"
+        bad[1].participant_sid = "PA_np_1"
+        bad[2].destination_identities = ["visitor", "bystander"]
+        bad[3].kind = 2u32
+        bad[4].user = .Some(LkUserPacket { topic: "lk.chat", participant_identity: "bystander" })
+        bad[5].user = .Some(LkUserPacket { topic: "lk.chat", participant_sid: "PA_np_1" })
+        bad[6].user = .Some(LkUserPacket { topic: "lk.chat", destination_sids: ["PA_np_1"] })
+        bad[7].user = .Some(LkUserPacket { topic: "lk.chat", destination_identities: ["bystander"] })
+        bad[8].user = .Some(LkUserPacket { topic: "private.topic" })
+        let speech = ks_header(["lk.transcription"])
+        // Only a transcript header may name the visitor, and it may name nobody else.
+        bad.push(nd_raw("bystander", 13u32, speech))
+        bad.push(nd_raw("visitor", 13u32, ks_header(["lk.chat"])))
+        bad.push(nd_raw("visitor", 14u32, speech))
+        for field in [0u32, 3u32, 7u32, 18u32] { bad.push(nd_raw("", field, [1u8])) }
+        bad.push(nd_raw("", 10u32, []))
+        // A message the data channel can never take would block every later one.
+        bad.push(nd_raw("", 14u32, Vec.zeroed_u8(16_384)))
+        for packet in bad { assert d.deliver_native_data(active, packet, 0) == .Refused }
+
+        let frame = nd_frame(active, 1u16)
+        for n in 0..4 {
+            let wrong = frame.clone()
+            if n == 0 { wrong.ssrc = 7u32 }
+            if n == 1 { wrong.payload_type = red_payload_type() }
+            if n == 2 { wrong.codec = .Red }
+            if n == 3 { wrong.payload = [] }
+            assert d.deliver_native_audio(active, wrong, 0, t) == .Refused
+        }
+
+        assert nd_read_data(d, 0, peer).is_empty() && nd_read_rtp(d, 0, peer).is_empty()
+        for idx in 0u64..3 { assert d.conns[idx].pending_dc_out.is_empty() && !d.conns[idx].closed }
+        assert d.host.srtp_packets_protected == 0 && d.host.forwarder.stats().forwarded_packets == 0
+        // None of that used up the real frame's sequence number.
+        assert d.deliver_native_audio(active, frame, 0, t) == .Sent
+        peer.close()
+        nk_close(mut d, clients)
+    }
+}
+
+test "native delivery: nothing is sent before the visitor accepts Demo, or once either has left" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let .Some(NdCall { d, active, clients }) = nd_call() else { assert false; return }
+        let t = nk_now_ms()
+        // Offered but not accepted, then accepted with no transport.
+        let .Some(early) = nd_connect(mut d, 0) else { assert false; return }
+        assert d.deliver_native_audio(active, nd_frame(active, 1u16), 0, t) == .NotReady
+        early.close()
+        nd_accept(mut d, 1, false)
+        assert d.deliver_native_audio(active, nd_frame(active, 1u16), 0, t) == .NotReady
+        nd_accept(mut d, 0, false)
+        let .Some(peer) = nd_connect(mut d, 0) else { assert false; return }
+        assert d.deliver_native_audio(active, nd_frame(active, 1u16), 0, t) == .Sent
+
+        // Unbound: a visitor that was never told of Demo would drop its packets.
+        d.conns[0].sub_tracks[0].active = false
+        assert d.deliver_native_data(active, nd_chat("x", 0), 0) == .NotReady
+        assert d.deliver_native_audio(active, nd_frame(active, 2u16), 0, t) == .NotReady
+        d.conns[0].sub_tracks[0].active = true
+
+        // Removed from the room, with its connection not yet evicted.
+        assert d.host.rooms.leave_participant("demo", "call", "visitor", t)
+        assert d.deliver_native_data(active, nd_chat("x", 0), 0) == .NotReady
+        assert d.deliver_native_audio(active, nd_frame(active, 2u16), 0, t) == .NotReady
+        assert d.conns[0].pending_dc_out.is_empty() && d.conns[1].pending_dc_out.is_empty()
+
+        assert d.end_native_participant(active.job.dispatch_id, t)
+        assert d.deliver_native_data(active, nd_chat("x", 0), 0) == .NotHeld
+        assert d.deliver_native_audio(active, nd_frame(active, 2u16), 0, t) == .NotHeld
+        peer.close()
+        nk_close(mut d, clients)
+    }
+}
+
+test "native delivery: a visitor whose data queue is full of reliable messages must rejoin" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let .Some(NdCall { d, active, clients }) = nd_call() else { assert false; return }
+        do_fill(mut d, 0, 127, true)
+        assert d.deliver_native_data(active, nd_chat("last", 0), 0) == .Sent
+        assert d.deliver_native_data(active, nd_chat("lost", 0), 0) == .Overflowed
+        assert d.conns[0].closed && !d.conns[1].closed
+        assert d.deliver_native_data(active, nd_chat("later", 0), 0) == .NotReady
+        assert d.conns[0].pending_dc_out.len() == 128
+        nk_close(mut d, clients)
+    }
+}
+
+test "native reply batch delivers in order, drops cancelled speech and keeps other jobs isolated" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let .Some(NdCall { d, active, clients }) = nd_call() else { assert false; return }
+        nd_accept(mut d, 0, false)
+        let .Some(peer) = nd_connect(mut d, 0) else { assert false; return }
+        assert nd_cancel(mut d, 4)
+        let stale = active.clone()
+        stale.participant_sid = "PA_stale"
+        let results = deliver_replies(mut d, [
+            NativeReply {
+                visitor_sid: "PA_np_0", job: stale, epoch: 5, chat: [nd_chat("stale", 5)], audio: .Some(nd_frame(active, 1u16)),
+            },
+            NativeReply {
+                visitor_sid: "PA_np_0", job: active.clone(), epoch: 4, chat: [nd_chat("late", 4), nd_raw("", 15u32, [1u8])],
+                audio: .Some(nd_frame(active, 2u16)),
+            },
+            NativeReply {
+                visitor_sid: "PA_np_0", job: active.clone(), epoch: 5, chat: [nd_chat("now", 5)], audio: .Some(nd_frame(active, 3u16)),
+            },
+            NativeReply {
+                visitor_sid: "PA_previous", job: active.clone(), epoch: 6,
+                chat: [nd_chat("previous session", 6)], audio: .Some(nd_frame(active, 4u16)),
+            },
+            NativeReply {
+                visitor_sid: "PA_previous", job: active.clone(), epoch: 6,
+                chat: [], audio: .Some(nd_frame(active, 5u16)),
+            },
+        ], nk_now_ms())
+        assert results.len() == 5
+        assert results[3].chat == [.NotHeld] && results[3].audio.is_none()
+        assert results[4].chat.is_empty() && results[4].audio == .Some(.NotHeld)
+        assert results[0].chat == [.NotHeld] && results[0].audio.is_none()
+        assert results[1].chat == [.Cancelled, .Sent] && results[1].audio == .Some(.Cancelled)
+        assert results[2].chat == [.Sent] && results[2].audio == .Some(.Sent)
+        let got = nd_read_data(d, 0, peer)
+        assert got.len() == 2 && got[0].0.raw_oneof_field == 15u32 && got[1].0.user.is_some()
+        assert nd_read_rtp(d, 0, peer).len() == 1
+        peer.close()
+        nk_close(mut d, clients)
+    }
+}

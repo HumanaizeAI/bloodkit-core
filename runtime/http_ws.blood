@@ -1,0 +1,555 @@
+// HTTP/1.1 parser/serializer, LiveKit/Twirp route classifier, and RFC 6455 WebSocket frame codec.
+namespace bloodkit_runtime
+
+pub struct HttpRequest {
+    pub method: str,
+    pub path: str,
+    pub query: str,
+    pub headers: Map<str, str>,
+    pub body: Vec<u8>,
+}
+
+@derive(Copy, std.Eq)
+pub enum RouteKind {
+    Health,
+    Metrics,
+    RtcSignal,
+    RtcValidate,
+    CorsPreflight,
+    AgentWorker,
+    TwirpCreateRoom,
+    TwirpListRooms,
+    TwirpDeleteRoom,
+    TwirpListParticipants,
+    TwirpRemoveParticipant,
+    TwirpCreateDispatch,
+    TwirpListDispatch,
+    TwirpDeleteDispatch,
+    NotFound,
+}
+
+@derive(Copy, std.Eq)
+pub enum WsOpcode {
+    Text,
+    Binary,
+    Close,
+    Ping,
+    Pong,
+}
+
+pub struct WsFrame {
+    pub fin: bool,
+    pub opcode: WsOpcode,
+    pub masked: bool,
+    pub payload: Vec<u8>,
+}
+
+fn find_header_end(raw: [u8]) -> Option<u64> {
+    if raw.len() < 4 { return .None }
+    let limit = raw.len() - 3
+    let i: u64 = 0
+    while i < limit {
+        if raw[i] == 13u8 && raw[i + 1] == 10u8 && raw[i + 2] == 13u8 && raw[i + 3] == 10u8 {
+            return .Some(i)
+        }
+        i = i + 1
+    }
+    .None
+}
+
+fn find_crlf(data: [u8], from: u64) -> Option<u64> {
+    if data.len() < 2 || from >= data.len() - 1 { return .None }
+    let limit = data.len() - 1
+    let i = from
+    while i < limit {
+        if data[i] == 13u8 && data[i + 1] == 10u8 {
+            return .Some(i)
+        }
+        i = i + 1
+    }
+    .None
+}
+
+fn find_byte(data: [u8], from: u64, needle: u8) -> Option<u64> {
+    let i = from
+    while i < data.len() {
+        if data[i] == needle { return .Some(i) }
+        i = i + 1
+    }
+    .None
+}
+
+fn starts_with_bearer_scheme(s: str) -> bool {
+    if s.len() <= 7 { return false }
+    let b0 = s.byte(0)
+    let b1 = s.byte(1)
+    let b2 = s.byte(2)
+    let b3 = s.byte(3)
+    let b4 = s.byte(4)
+    let b5 = s.byte(5)
+    let b6 = s.byte(6)
+    (b0 == 66u8 || b0 == 98u8)
+        && (b1 == 69u8 || b1 == 101u8)
+        && (b2 == 65u8 || b2 == 97u8)
+        && (b3 == 82u8 || b3 == 114u8)
+        && (b4 == 69u8 || b4 == 101u8)
+        && (b5 == 82u8 || b5 == 114u8)
+        && b6 == 32u8
+}
+
+fn bytes_to_str(slice: [u8]) -> Option<str> {
+    let s = try { std.text.from_utf8_slice(slice)? } catch { std.Malformed { .. } => { return .None } }
+    .Some(s)
+}
+
+fn trim_ows_bytes(slice: [u8]) -> [u8] {
+    let start: u64 = 0
+    while start < slice.len() && (slice[start] == 32u8 || slice[start] == 9u8) {
+        start = start + 1
+    }
+    let end = slice.len()
+    while end > start && (slice[end - 1] == 32u8 || slice[end - 1] == 9u8) {
+        end = end - 1
+    }
+    slice[start..end]
+}
+
+fn is_valid_header_name(name: [u8]) -> bool {
+    if name.len() == 0 { return false }
+    let i: u64 = 0
+    while i < name.len() {
+        let b = name[i]
+        // Reject control chars, DEL, whitespace, and non-ASCII bytes in header field names.
+        if b <= 32u8 || b >= 127u8 { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn ascii_lower_bytes_to_str(slice: [u8]) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(slice.len())
+    let i: u64 = 0
+    while i < slice.len() {
+        let b = slice[i]
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1
+    }
+    let s = try { out.into_str()? } catch { std.Malformed { .. } => { return .None } }
+    .Some(s)
+}
+
+fn parse_decimal_u64(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+        i = i + 1
+    }
+    let n = try { std.text.parse_u64(s)? } catch {
+        std.Malformed { .. } => { return .None }
+        std.Overflow { .. } => { return .None }
+    }
+    .Some(n)
+}
+
+fn parse_request_line(line: [u8]) -> Option<(str, str, str)> {
+    let .Some(sp1) = find_byte(line, 0, 32u8) else { return .None }
+    if sp1 == 0 { return .None }
+    let .Some(sp2) = find_byte(line, sp1 + 1, 32u8) else { return .None }
+    if sp2 <= sp1 + 1 || sp2 + 1 >= line.len() { return .None }
+
+    let .Some(method) = bytes_to_str(line[..sp1]) else { return .None }
+    let .Some(target) = bytes_to_str(line[sp1 + 1..sp2]) else { return .None }
+    let .Some(version) = bytes_to_str(line[sp2 + 1..]) else { return .None }
+
+    if version != "HTTP/1.1" && version != "HTTP/1.0" { return .None }
+
+    let .Some(q_pos) = find_byte(line[sp1 + 1..sp2], 0, 63u8) else {
+        return .Some((method, target, ""))
+    }
+    let target_slice = line[sp1 + 1..sp2]
+    let .Some(path) = bytes_to_str(target_slice[..q_pos]) else { return .None }
+    let .Some(query) = bytes_to_str(target_slice[q_pos + 1..]) else { return .None }
+    .Some((method, path, query))
+}
+
+// Parse an HTTP/1.1 request including request line, query split, header folding/lowercasing,
+// and Content-Length body slicing.
+pub fn parse_http_request(raw: [u8]) -> Option<HttpRequest> {
+    let .Some(header_end) = find_header_end(raw) else { return .None }
+    let head = raw[..header_end]
+
+    let first_end = match find_crlf(head, 0) {
+        .Some(pos) => pos,
+        .None => head.len(),
+    }
+    let .Some((method, path, query)) = parse_request_line(head[..first_end]) else { return .None }
+
+    let headers: Map<str, str> = Map.new()
+    let last_header: Option<str> = .None
+    let pos = first_end
+    while pos < head.len() {
+        // Advance past \r\n separator.
+        pos = pos + 2
+        if pos >= head.len() { break }
+        let line_end = match find_crlf(head, pos) {
+            .Some(next_crlf) => next_crlf,
+            .None => head.len(),
+        }
+        let line = head[pos..line_end]
+        pos = line_end
+
+        if line.len() == 0 { continue }
+
+        // Obsolete line folding (obs-fold): continuation line starting with SP or HTAB.
+        if line[0] == 32u8 || line[0] == 9u8 {
+            let .Some(prev_key) = last_header else { return .None }
+            let .Some(cont) = bytes_to_str(trim_ows_bytes(line)) else { return .None }
+            let combined = std.bytes.Bytes.new()
+            if headers.get_view_str(prev_key) is .Some(prev_val) {
+                combined.push_str(prev_val)
+            }
+            if !cont.is_empty() {
+                combined.push_byte(32u8)
+                combined.push_str(cont)
+            }
+            let merged = try { combined.into_str()? } catch { std.Malformed { .. } => { return .None } }
+            headers.insert(prev_key.clone(), move merged)
+            continue
+        }
+
+        let .Some(colon) = find_byte(line, 0, 58u8) else { return .None }
+        let name_bytes = line[..colon]
+        if !is_valid_header_name(name_bytes) { return .None }
+        let .Some(name) = ascii_lower_bytes_to_str(name_bytes) else { return .None }
+        let .Some(val) = bytes_to_str(trim_ows_bytes(line[colon + 1..])) else { return .None }
+
+        if headers.get_view_str(name) is .Some(existing) {
+            let folded = std.bytes.Bytes.with_capacity(existing.len() + 2 + val.len())
+            folded.push_str(existing)
+            folded.push_str(", ")
+            folded.push_str(val)
+            let merged = try { folded.into_str()? } catch { std.Malformed { .. } => { return .None } }
+            headers.insert(name.clone(), move merged)
+        } else {
+            headers.insert(name.clone(), move val)
+        }
+        last_header = .Some(name)
+    }
+
+    let body_start = header_end + 4
+    let body = Vec.new<u8>()
+    if headers.get_view_str("content-length") is .Some(cl_val) {
+        let .Some(content_len) = parse_decimal_u64(cl_val.trim()) else { return .None }
+        if raw.len() - body_start < content_len { return .None }
+        let buf = std.bytes.Bytes.with_capacity(content_len)
+        buf.push_bytes(raw[body_start..body_start + content_len])
+        body = std.bytes.Bytes.into_vec(move buf)
+    }
+
+    .Some(HttpRequest {
+        method: method,
+        path: path,
+        query: query,
+        headers: headers,
+        body: body,
+    })
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return .Some(b - 48u8) }
+    if b >= 65u8 && b <= 70u8 { return .Some(b - 55u8) }
+    if b >= 97u8 && b <= 102u8 { return .Some(b - 87u8) }
+    .None
+}
+
+fn percent_decode_query_range(s: str, from: u64, to: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(to - from)
+    let i = from
+    while i < to {
+        let b = s.byte(i)
+        if b == 37u8 && i + 2 < to {
+            if hex_nibble(s.byte(i + 1)) is .Some(hi) {
+                if hex_nibble(s.byte(i + 2)) is .Some(lo) {
+                    out.push_byte((hi << 4) | lo)
+                    i = i + 3
+                    continue
+                }
+            }
+        }
+        out.push_byte(b)
+        i = i + 1
+    }
+    try { out.into_str()? } catch { std.Malformed { .. } => s[from..to].clone() }
+}
+
+// Extract JWT / bearer token from Authorization: Bearer <token> header
+// or query parameter access_token=<token> (used by /rtc and /agent WebSocket upgrades).
+pub fn extract_bearer_token(req: HttpRequest) -> Option<str> {
+    if req.headers.get_view_str("authorization") is .Some(auth_val) {
+        let trimmed = auth_val.trim()
+        if starts_with_bearer_scheme(trimmed) {
+            let token = trimmed[7..].trim()
+            if !token.is_empty() {
+                return .Some(token)
+            }
+        }
+    }
+
+    query_param(req.query, "access_token")
+}
+
+// The first nonempty value of a query parameter, matched by its whole name.
+priv fn query_param(query: str, name: str) -> Option<str> {
+    let qlen = query.len()
+    let seg_start: u64 = 0
+    while seg_start < qlen {
+        let seg_end = seg_start
+        while seg_end < qlen && query.byte(seg_end) != 38u8 { seg_end += 1 }
+        let eq = seg_start
+        while eq < seg_end && query.byte(eq) != 61u8 { eq += 1 }
+        if eq + 1 < seg_end && eq - seg_start == name.len() && query.matches_at(seg_start, name) {
+            return .Some(percent_decode_query_range(query, eq + 1, seg_end))
+        }
+        seg_start = seg_end + 1
+    }
+    .None
+}
+
+// LiveKit SDKs send reconnect=1 when they expect to keep their peer connections.
+pub fn is_resume_request(req: HttpRequest) -> bool {
+    match query_param(req.query, "reconnect") {
+        .Some(value) => value == "1" || value == "true",
+        .None => false,
+    }
+}
+
+fn build_http_response(status: u16, reason: str, content_type: str, body: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(128 + body.len())
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(status.to_u64())
+    out.push_byte(32u8)
+    out.push_str(reason)
+    out.push_str("\r\nContent-Type: ")
+    out.push_str(content_type)
+    out.push_str("\r\nContent-Length: ")
+    out.push_u64(body.len())
+    out.push_str("\r\nConnection: close\r\n\r\n")
+    out.push_str(body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn http_text_response(status: u16, reason: str, body: str) -> Vec<u8> {
+    build_http_response(status, reason, "text/plain; charset=utf-8", body)
+}
+
+pub fn http_json_response(status: u16, reason: str, body: str) -> Vec<u8> {
+    build_http_response(status, reason, "application/json", body)
+}
+
+pub fn http_bytes_response(status: u16, reason: str, content_type: str, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(160 + body.len())
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(status.to_u64())
+    out.push_byte(32u8)
+    out.push_str(reason)
+    out.push_str("\r\nContent-Type: ")
+    out.push_str(content_type)
+    out.push_str("\r\nAccess-Control-Allow-Origin: *")
+    out.push_str("\r\nAccess-Control-Allow-Headers: *")
+    out.push_str("\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS")
+    out.push_str("\r\nContent-Length: ")
+    out.push_u64(body.len())
+    out.push_str("\r\nConnection: close\r\n\r\n")
+    out.push_bytes(body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn http_cors_text_response(status: u16, reason: str, body: str) -> Vec<u8> {
+    http_bytes_response(status, reason, "text/plain; charset=utf-8", std.bytes.of_str(body).view_of())
+}
+
+// Build RFC 6455 HTTP 101 Switching Protocols response using OpenSSL SHA-1 + Base64.
+pub fn http_ws_upgrade_response(client_key: str) -> Option<Vec<u8>> needs { NativeCrypto } {
+    let trimmed = client_key.trim()
+    if trimmed.is_empty() { return .None }
+    let .Some(accept) = websocket_accept_key(trimmed) else { return .None }
+
+    let out = std.bytes.Bytes.with_capacity(160)
+    out.push_str("HTTP/1.1 101 Switching Protocols\r\n")
+    out.push_str("Upgrade: websocket\r\n")
+    out.push_str("Connection: Upgrade\r\n")
+    out.push_str("Sec-WebSocket-Accept: ")
+    out.push_str(accept)
+    out.push_str("\r\n\r\n")
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+// Classify LiveKit-compatible voice endpoints; explicitly returns NotFound (404) for
+// Egress, Ingress, SIP, WHIP, and any unsupported path or method.
+pub fn classify_route(method: str, path: str) -> RouteKind {
+    if method == "OPTIONS" {
+        return RouteKind.CorsPreflight
+    }
+    if method == "GET" {
+        if path == "/" { return RouteKind.Health }
+        if path == "/metrics" { return RouteKind.Metrics }
+        if path == "/rtc" { return RouteKind.RtcSignal }
+        if path == "/rtc/validate" { return RouteKind.RtcValidate }
+        if path == "/agent" { return RouteKind.AgentWorker }
+        return RouteKind.NotFound
+    }
+    if method == "POST" {
+        if path == "/twirp/livekit.RoomService/CreateRoom" { return RouteKind.TwirpCreateRoom }
+        if path == "/twirp/livekit.RoomService/ListRooms" { return RouteKind.TwirpListRooms }
+        if path == "/twirp/livekit.RoomService/DeleteRoom" { return RouteKind.TwirpDeleteRoom }
+        if path == "/twirp/livekit.RoomService/ListParticipants" { return RouteKind.TwirpListParticipants }
+        if path == "/twirp/livekit.RoomService/RemoveParticipant" { return RouteKind.TwirpRemoveParticipant }
+        if path == "/twirp/livekit.AgentDispatchService/CreateDispatch" { return RouteKind.TwirpCreateDispatch }
+        if path == "/twirp/livekit.AgentDispatchService/ListDispatch" { return RouteKind.TwirpListDispatch }
+        if path == "/twirp/livekit.AgentDispatchService/DeleteDispatch" { return RouteKind.TwirpDeleteDispatch }
+        return RouteKind.NotFound
+    }
+    RouteKind.NotFound
+}
+
+fn ws_opcode_to_byte(opcode: WsOpcode) -> u8 {
+    match opcode {
+        WsOpcode.Text => 0x01u8,
+        WsOpcode.Binary => 0x02u8,
+        WsOpcode.Close => 0x08u8,
+        WsOpcode.Ping => 0x09u8,
+        WsOpcode.Pong => 0x0Au8,
+    }
+}
+
+fn ws_byte_to_opcode(b: u8) -> Option<WsOpcode> {
+    if b == 0x01u8 { return .Some(WsOpcode.Text) }
+    if b == 0x02u8 { return .Some(WsOpcode.Binary) }
+    if b == 0x08u8 { return .Some(WsOpcode.Close) }
+    if b == 0x09u8 { return .Some(WsOpcode.Ping) }
+    if b == 0x0Au8 { return .Some(WsOpcode.Pong) }
+    .None
+}
+
+fn is_control_opcode(opcode: WsOpcode) -> bool {
+    match opcode {
+        WsOpcode.Close => true,
+        WsOpcode.Ping => true,
+        WsOpcode.Pong => true,
+        WsOpcode.Text => false,
+        WsOpcode.Binary => false,
+    }
+}
+
+// Encode a complete RFC 6455 WebSocket frame (supports 7-bit, 16-bit, and 64-bit lengths).
+pub fn encode_ws_frame(opcode: WsOpcode, payload: [u8], masked: bool, mask_key: [u8; 4]) -> Vec<u8> {
+    let n = payload.len()
+    let out = std.bytes.Bytes.with_capacity(n + 14)
+    out.push_byte(0x80u8 | ws_opcode_to_byte(opcode))
+
+    let mask_bit: u8 = if masked { 0x80u8 } else { 0u8 }
+    if n < 126 {
+        out.push_byte(mask_bit | n.to_u8())
+    } else if n <= 65535 {
+        out.push_byte(mask_bit | 126u8)
+        out.push_u16_be(n.to_u16())
+    } else {
+        out.push_byte(mask_bit | 127u8)
+        out.push_u64_be(n)
+    }
+
+    if masked {
+        out.push_byte(mask_key[0])
+        out.push_byte(mask_key[1])
+        out.push_byte(mask_key[2])
+        out.push_byte(mask_key[3])
+        let i: u64 = 0
+        while i < n {
+            out.push_byte(payload[i] ^ mask_key[i & 3])
+            i = i + 1
+        }
+    } else {
+        out.push_bytes(payload)
+    }
+
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// Decode a single RFC 6455 WebSocket frame, returning the decoded frame and exact bytes consumed.
+// Unmasks masked payloads and rejects truncated or malformed frames.
+pub fn decode_ws_frame(raw: [u8]) -> Option<(WsFrame, u64)> {
+    if raw.len() < 2 { return .None }
+
+    let b0 = raw[0]
+    let b1 = raw[1]
+    if (b0 & 0x70u8) != 0u8 { return .None }
+
+    let fin = (b0 & 0x80u8) != 0u8
+    let .Some(opcode) = ws_byte_to_opcode(b0 & 0x0Fu8) else { return .None }
+
+    let masked = (b1 & 0x80u8) != 0u8
+    let len7 = (b1 & 0x7Fu8).to_u64()
+
+    let offset: u64 = 2
+    let payload_len: u64 = 0
+    if len7 < 126 {
+        payload_len = len7
+    } else if len7 == 126 {
+        if raw.len() < 4 { return .None }
+        payload_len = (raw[2].to_u64() << 8) | raw[3].to_u64()
+        offset = 4
+    } else {
+        if raw.len() < 10 { return .None }
+        // RFC 6455 Section 5.2: MSB of 64-bit extended payload length must be 0.
+        if (raw[2] & 0x80u8) != 0u8 { return .None }
+        payload_len = (raw[2].to_u64() << 56)
+            | (raw[3].to_u64() << 48)
+            | (raw[4].to_u64() << 40)
+            | (raw[5].to_u64() << 32)
+            | (raw[6].to_u64() << 24)
+            | (raw[7].to_u64() << 16)
+            | (raw[8].to_u64() << 8)
+            | raw[9].to_u64()
+        offset = 10
+    }
+
+    // RFC 6455 Section 5.5: control frames must not be fragmented or exceed 125 bytes.
+    if is_control_opcode(opcode) && (!fin || payload_len > 125) {
+        return .None
+    }
+
+    let mask_key: [u8; 4] = [0u8; 4]
+    if masked {
+        if raw.len() - offset < 4 { return .None }
+        mask_key = [raw[offset], raw[offset + 1], raw[offset + 2], raw[offset + 3]]
+        offset = offset + 4
+    }
+
+    if raw.len() - offset < payload_len { return .None }
+    let consumed = offset + payload_len
+
+    let payload_buf = std.bytes.Bytes.with_capacity(payload_len)
+    if masked {
+        let i: u64 = 0
+        while i < payload_len {
+            payload_buf.push_byte(raw[offset + i] ^ mask_key[i & 3])
+            i = i + 1
+        }
+    } else {
+        payload_buf.push_bytes(raw[offset..consumed])
+    }
+
+    let frame = WsFrame {
+        fin: fin,
+        opcode: opcode,
+        masked: masked,
+        payload: std.bytes.Bytes.into_vec(move payload_buf),
+    }
+    .Some((frame, consumed))
+}

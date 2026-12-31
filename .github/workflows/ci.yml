@@ -1,0 +1,97 @@
+name: CI
+on:
+  pull_request:
+  push:
+    branches: ['**']
+permissions:
+  contents: read
+concurrency:
+  group: bloodkit-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  verify:
+    name: Linux native and transport
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install Linux native transport dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          scripts/linux-deps.sh
+          BLOOD_CC="$(command -v clang-16 || command -v clang)"
+          test -x "$BLOOD_CC"
+          echo "BLOOD_CC=${BLOOD_CC}" >> "$GITHUB_ENV"
+          echo "BLOOD_JOBS=2" >> "$GITHUB_ENV"
+      - name: Install pinned Blood and pstack
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/update_pstack.py fetch --dest .pstack/plugin &
+          pstack=$!
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 2 https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-linux-x86_64.tar.gz -o blood.tgz
+          echo '48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6  blood.tgz' | sha256sum -c -
+          mkdir compiler
+          tar -xzf blood.tgz -C compiler
+          echo "$RUNNER_TEMP/compiler" >> "$GITHUB_PATH"
+          wait "$pstack"
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: dist/failed-tests.txt
+          key: blood-tests-v1-${{ github.ref }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: blood-tests-v1-${{ github.ref }}-
+      - name: Verify plugin, check, lint and run both test engines
+        id: suite
+        run: scripts/ci
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        if: failure() && steps.suite.outcome == 'failure' && hashFiles('dist/failed-tests.txt') != ''
+        with:
+          path: dist/failed-tests.txt
+          key: blood-tests-v1-${{ github.ref }}-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Commit the new Blood regression guards
+        run: git diff --exit-code -- scripts/regression-tests.json
+      - name: Build ABI 2 staticlib and verify Go-free native host
+        run: scripts/ci-linux-runtime.sh --skip-ci
+  container:
+    name: Container build and loopback
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - run: docker build -f runtime/Dockerfile.native -t bloodkit-core:ci .
+      - run: |
+          docker run --rm --network none bloodkit-core:ci --self-check
+          docker run --rm --network none bloodkit-core:ci --smoke
+  privacy:
+    name: Release privacy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Check the tracked snapshot
+        run: |
+          set -euo pipefail
+          curl --retry 2 -fsSL https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz -o "$RUNNER_TEMP/gitleaks.tgz"
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $RUNNER_TEMP/gitleaks.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/gitleaks.tgz" -C "$RUNNER_TEMP" gitleaks
+          PATH="$RUNNER_TEMP:$PATH" python3 scripts/check_release.py
+  probe:
+    name: Independent benchmark client
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - run: |
+          cd benchmarks/probe
+          GOTOOLCHAIN=auto go test -mod=readonly ./...
+          go mod verify

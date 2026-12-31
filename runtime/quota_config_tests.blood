@@ -1,0 +1,29 @@
+namespace bloodkit_runtime
+
+priv fn quota_json(demo: str, aux: str) -> str {
+    let first = "{\"tenant_id\":\"demo\",\"api_key\":\"fixture-demo\",\"api_secret\":\"fixture-secret-for-demo-at-least-32-bytes\",\"agent_name\":\"demo\"$demo}"
+    let second = "{\"tenant_id\":\"bravo\",\"api_key\":\"fixture-aux\",\"api_secret\":\"fixture-secret-for-aux-at-least-32-bytes\",\"agent_name\":\"auxiliary-agent\"$aux}"
+    nk_json_cfg("$first,$second")
+}
+
+test "room quota parser preserves distinct tenant limits and explicit zero" {
+    let json = quota_json(",\"max_rooms\":16", ",\"max_rooms\":8")
+    let .Some(cfg) = parse_host_config_json(json) else { assert false; return }
+    assert cfg.tenants[0].tenant_id == "demo" && cfg.tenants[0].max_rooms == 16
+    assert cfg.tenants[1].tenant_id == "bravo" && cfg.tenants[1].max_rooms == 8
+
+    let zero = quota_json(",\"max_rooms\":0", ",\"max_rooms\":1")
+    let .Some(parsed) = parse_host_config_json(zero) else { assert false; return }
+    assert parsed.tenants[0].max_rooms == 0 && parsed.tenants[1].max_rooms == 1
+}
+
+test "missing or invalid room quota on either tenant rejects the entire config" {
+    let valid = ",\"max_rooms\":8"
+    for invalid in [
+        "", ",\"max_rooms\":null", ",\"max_rooms\":\"8\"", ",\"max_rooms\":-1",
+        ",\"max_rooms\":1.5", ",\"max_rooms\":18446744073709551616",
+    ] {
+        assert parse_host_config_json(quota_json(invalid, valid)).is_none()
+        assert parse_host_config_json(quota_json(valid, invalid)).is_none()
+    }
+}

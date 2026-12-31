@@ -1,0 +1,258 @@
+namespace bloodkit_runtime
+
+pub struct Participant {
+    pub identity: str,
+    pub name: str,
+    pub role: ParticipantRole,
+    pub codec: AudioCodec,
+    pub metadata: str,
+    pub grant: VideoGrant,
+    pub voice_attr: Option<str>,
+    pub attributes: Vec<(str, str)>,
+}
+
+// What other participants may see about a member after an accepted update.
+pub struct ParticipantProfile {
+    pub name: str,
+    pub metadata: str,
+    pub attributes: Vec<(str, str)>,
+}
+
+pub enum ProfileUpdate {
+    Applied(ParticipantProfile),
+    NotAllowed,
+    LimitExceeded,
+}
+
+// LiveKit's default limits, in bytes. Attributes count keys and values together.
+const MAX_PARTICIPANT_NAME: u64 = 256
+const MAX_PARTICIPANT_METADATA: u64 = 64_000
+const MAX_PARTICIPANT_ATTRIBUTES: u64 = 64_000
+
+@derive(Copy)
+priv enum Occupancy {
+    Waiting(u64),
+    Occupied,
+    Departed(u64),
+}
+
+pub struct Room {
+    pub tenant_id: str,
+    pub room_name: str,
+    pub limits: RoomLimits,
+    pub participants: Map<str, Participant>,
+    pub cancelled_epoch: Option<u64>,
+    priv occupancy: Occupancy,
+}
+
+priv struct TenantRooms {
+    api_key: str,
+    max_rooms: u64,
+    rooms: Map<str, Room>,
+}
+
+pub struct RoomStore {
+    priv tenants: Map<str, TenantRooms>,
+}
+
+pub fn RoomStore.new(registry: TenantRegistry) -> RoomStore {
+    let tenants: Map<str, TenantRooms> = Map.new()
+    for config in registry.by_key.values_view() {
+        tenants.insert(config.tenant_id.clone(), TenantRooms {
+            api_key: config.api_key.clone(), max_rooms: config.max_rooms, rooms: Map.new(),
+        })
+    }
+    RoomStore { tenants }
+}
+
+fn RoomStore.room_slots(store: RoomStore) -> (u64, u64) {
+    let used = 0u64
+    let capacity = 0u64
+    for tenant in store.tenants.values_view() {
+        used += tenant.rooms.len()
+        if tenant.max_rooms > 0xffffffffffffffffu64 - capacity {
+            capacity = 0xffffffffffffffffu64
+        } else {
+            capacity += tenant.max_rooms
+        }
+    }
+    (used, capacity)
+}
+
+@derive(Copy, std.Eq)
+pub enum RoomCreation {
+    Created,
+    Invalid,
+    Duplicate,
+    Full,
+}
+
+pub fn RoomStore.create_room(mut store: RoomStore, tenant_id: str, room_name: str, limits: RoomLimits, now_ms: u64) -> bool {
+    store.try_create_room(tenant_id, room_name, limits, now_ms) == RoomCreation.Created
+}
+
+pub fn RoomStore.try_create_room(mut store: RoomStore, tenant_id: str, room_name: str, limits: RoomLimits, now_ms: u64) -> RoomCreation {
+    let .Some(tenant) = store.tenants.get_view(tenant_id) else { return .Invalid }
+    if room_name.is_empty() { return .Invalid }
+    if tenant.rooms.contains(room_name) { return .Duplicate }
+    if tenant.rooms.len() >= tenant.max_rooms { return .Full }
+    let inserted = store.tenants.modify(tenant_id) { mut customer =>
+        customer.rooms.insert(room_name.clone(), Room {
+            tenant_id: tenant_id.clone(), room_name: room_name.clone(), limits,
+            participants: Map.new(), cancelled_epoch: .None, occupancy: .Waiting(now_ms),
+        })
+    }
+    if inserted { .Created } else { .Invalid }
+}
+
+pub fn RoomStore.get_room(store: RoomStore, tenant_id: str, room_name: str) -> Option<view Room> {
+    let .Some(tenant) = store.tenants.get_view(tenant_id) else { return .None }
+    tenant.rooms.get_view(room_name)
+}
+
+pub fn RoomStore.list_rooms(store: RoomStore, tenant_id: str) -> Vec<str> {
+    let .Some(tenant) = store.tenants.get_view(tenant_id) else { return [] }
+    [name.clone() for name in tenant.rooms.keys_view()]
+}
+
+pub fn RoomStore.delete_room(mut store: RoomStore, tenant_id: str, room_name: str) -> bool {
+    let .Some(i) = store.tenants.index_of_opt(tenant_id) else { return false }
+    let tenants = store.tenants.values_view_mut()
+    tenants[i].rooms.remove(room_name).is_some()
+}
+
+priv fn Room.expired(room: Room, now_ms: u64) -> bool {
+    match room.occupancy {
+        .Waiting(start) => now_ms >= start && (now_ms - start) / 1000 >= room.limits.empty_timeout_s,
+        .Departed(start) => now_ms >= start && (now_ms - start) / 1000 >= room.limits.departure_timeout_s,
+        .Occupied => false,
+    }
+}
+
+pub fn RoomStore.tick_timeouts(mut store: RoomStore, now_ms: u64) -> Vec<(str, str)> {
+    let keys: Vec<(str, str)> = []
+    for tenant in store.tenants.values_view() {
+        for room in tenant.rooms.values_view() {
+            if room.expired(now_ms) { keys.push((room.tenant_id.clone(), room.room_name.clone())) }
+        }
+    }
+    for key in keys {
+        let (tenant_id, room_name) = key
+        let _ = store.delete_room(tenant_id, room_name)
+    }
+    keys
+}
+
+pub fn token_attributes(claims: AuthClaims) -> Vec<(str, str)> {
+    match claims.voice_attr {
+        .Some(voice) => [("humanaize.voice", voice.clone())],
+        .None => [],
+    }
+}
+
+pub fn RoomStore.join_participant(mut store: RoomStore, claims: AuthClaims, room_name: str, role: ParticipantRole, codec: AudioCodec, now_ms: u64) -> bool {
+    if !authorize_room_join(claims, room_name) { return false }
+    let .Some(i) = store.tenants.index_of_opt(claims.tenant_id) else { return false }
+    let tenants = store.tenants.values_view_mut()
+    if tenants[i].api_key != claims.api_key { return false }
+    let .Some(room) = tenants[i].rooms.get_view(room_name) else { return false }
+    if room.expired(now_ms) || room.participants.contains(claims.identity)
+        || room.participants.len() >= room.limits.max_participants { return false }
+    tenants[i].rooms.modify(room_name) { mut target =>
+        target.participants.insert(claims.identity.clone(), Participant {
+            identity: claims.identity.clone(), name: claims.name.clone(), role, codec,
+            metadata: "", grant: claims.grant.clone(), voice_attr: claims.voice_attr.clone(),
+            attributes: token_attributes(claims),
+        })
+        target.occupancy = .Occupied
+    }
+}
+
+pub fn RoomStore.update_participant_metadata(mut store: RoomStore, claims: AuthClaims, room_name: str, new_metadata: str) -> bool {
+    if !claims.grant.can_update_own_metadata || !authorize_room_join(claims, room_name) { return false }
+    let .Some(i) = store.tenants.index_of_opt(claims.tenant_id) else { return false }
+    let tenants = store.tenants.values_view_mut()
+    if tenants[i].api_key != claims.api_key { return false }
+    let .Some(j) = tenants[i].rooms.index_of_opt(room_name) else { return false }
+    let rooms = tenants[i].rooms.values_view_mut()
+    let .Some(member) = rooms[j].participants.get_view(claims.identity) else { return false }
+    if !member.grant.can_update_own_metadata { return false }
+    rooms[j].participants.modify(claims.identity) { mut participant =>
+        participant.metadata = new_metadata.clone()
+    }
+}
+
+priv fn merge_attributes(current: Vec<(str, str)>, changes: Vec<(str, str)>) -> Vec<(str, str)> {
+    let merged: Map<str, str> = Map.new()
+    for kv in current { merged.insert(kv.0.clone(), kv.1.clone()) }
+    for kv in changes {
+        if kv.1.is_empty() { let _ = merged.remove(kv.0) } else { merged.insert(kv.0.clone(), kv.1.clone()) }
+    }
+    let kept: Vec<(str, str)> = []
+    for key in merged.keys_view() { kept.push((key.clone(), merged.get(key) ?? "")) }
+    kept
+}
+
+// LiveKit merge rules: an empty name or metadata keeps the current value, attributes
+// merge by key, and an empty attribute value removes the key. A refusal changes nothing.
+pub fn RoomStore.update_participant_profile(mut store: RoomStore, claims: AuthClaims, room_name: str, name: str, metadata: str, attributes: Vec<(str, str)>) -> ProfileUpdate {
+    if !claims.grant.can_update_own_metadata || !authorize_room_join(claims, room_name) { return .NotAllowed }
+    let .Some(i) = store.tenants.index_of_opt(claims.tenant_id) else { return .NotAllowed }
+    let tenants = store.tenants.values_view_mut()
+    if tenants[i].api_key != claims.api_key { return .NotAllowed }
+    let .Some(j) = tenants[i].rooms.index_of_opt(room_name) else { return .NotAllowed }
+    let rooms = tenants[i].rooms.values_view_mut()
+    let .Some(member) = rooms[j].participants.get_view(claims.identity) else { return .NotAllowed }
+    if !member.grant.can_update_own_metadata { return .NotAllowed }
+    if name.len() > MAX_PARTICIPANT_NAME || metadata.len() > MAX_PARTICIPANT_METADATA { return .LimitExceeded }
+
+    let kept = merge_attributes(member.attributes, attributes)
+    let size = 0u64
+    for kv in kept { size += kv.0.len() + kv.1.len() }
+    if size > MAX_PARTICIPANT_ATTRIBUTES { return .LimitExceeded }
+
+    let profile = ParticipantProfile {
+        name: if name.is_empty() { member.name.clone() } else { name.clone() },
+        metadata: if metadata.is_empty() { member.metadata.clone() } else { metadata.clone() },
+        attributes: kept,
+    }
+    rooms[j].participants.modify(claims.identity) { mut participant =>
+        participant.name = profile.name.clone()
+        participant.metadata = profile.metadata.clone()
+        participant.attributes = profile.attributes.clone()
+    }
+    .Applied(profile)
+}
+
+pub fn RoomStore.leave_participant(mut store: RoomStore, tenant_id: str, room_name: str, identity: str, now_ms: u64) -> bool {
+    let .Some(i) = store.tenants.index_of_opt(tenant_id) else { return false }
+    let tenants = store.tenants.values_view_mut()
+    let .Some(j) = tenants[i].rooms.index_of_opt(room_name) else { return false }
+    let rooms = tenants[i].rooms.values_view_mut()
+    if rooms[j].participants.remove(identity).is_none() { return false }
+    if rooms[j].participants.len() == 0 { rooms[j].occupancy = .Departed(now_ms) }
+    true
+}
+
+priv fn allowed_topic(topic: str) -> bool {
+    topic == "concierge.action" || topic == "concierge.page" || topic == "concierge.cancel"
+        || topic == "concierge.control" || topic == "lk.chat" || topic == "lk.transcription"
+        || topic == "voiceprobe.request" || topic == "voiceprobe.ack"
+}
+
+// The transport supplies the authenticated session's tenant, room and sender.
+// None drops the packet. An accepted packet can have zero other participants.
+pub fn RoomStore.route_data(mut store: RoomStore, pkt: DataPacket) -> Option<Vec<str>> {
+    if !allowed_topic(pkt.topic) { return .None }
+    let .Some(i) = store.tenants.index_of_opt(pkt.tenant_id) else { return .None }
+    let tenants = store.tenants.values_view_mut()
+    let .Some(j) = tenants[i].rooms.index_of_opt(pkt.room_name) else { return .None }
+    let rooms = tenants[i].rooms.values_view_mut()
+    let .Some(sender) = rooms[j].participants.get_view(pkt.sender_identity) else { return .None }
+    if !sender.grant.can_publish_data { return .None }
+    if rooms[j].cancelled_epoch is .Some(epoch) {
+        if pkt.epoch > 0 && pkt.epoch <= epoch { return .None }
+    }
+    if pkt.topic == "concierge.cancel" && pkt.epoch > 0 { rooms[j].cancelled_epoch = .Some(pkt.epoch) }
+    .Some([id.clone() for id in rooms[j].participants.keys_view() if id != pkt.sender_identity])
+}

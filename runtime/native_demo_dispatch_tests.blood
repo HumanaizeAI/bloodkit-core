@@ -1,0 +1,276 @@
+// Deterministic offline tests for opt-in single-tenant native Demo job claim and release.
+// Every deadline uses an injected clock, synthetic credentials, and loopback sockets only.
+namespace bloodkit_runtime
+
+priv fn nk_now_ms() -> u64 { 1_700_000_000_000u64 }
+
+priv fn nk_meta(agent: str, visitor: str) -> str {
+    "{\"agentIdentity\":${std.json.encode(agent)},\"participantIdentity\":${std.json.encode(visitor)}}"
+}
+
+priv fn nk_tenant(id: str, agent_name: str, native_demo: bool) -> HostTenantJson {
+    HostTenantJson {
+        tenant_id: id.clone(),
+        api_key: "nk-key-$id",
+        api_secret: "nk-fixture-secret-at-least-32-bytes-$id",
+        agent_name: agent_name.clone(),
+        max_rooms: 8u64,
+        native_demo: native_demo,
+    }
+}
+
+priv fn nk_cfg(tenants: Vec<HostTenantJson>) -> HostConfigJson {
+    HostConfigJson {
+        bind_host: "127.0.0.1",
+        http_port: 0u16,
+        metrics_user: "monitor",
+        metrics_pass: "nk-metrics-password-1234",
+        node_ip: "127.0.0.1",
+        tenants: tenants.clone(),
+    }
+}
+
+priv fn nk_json_cfg(tenants_json: str) -> str {
+    "{\"bind_host\":\"127.0.0.1\",\"http_port\":0,\"metrics_user\":\"monitor\",\"metrics_pass\":\"nk-metrics-password-1234\",\"node_ip\":\"127.0.0.1\",\"tenants\":[$tenants_json]}"
+}
+
+priv fn nk_daemon(tenants: Vec<HostTenantJson>) -> Option<BloodKitDaemon> needs { NativeNet } {
+    let .Some(host) = BloodKitHost.from_config(nk_cfg(tenants)) else { return .None }
+    let .Some((listen_fd, port)) = net_listen_ipv4("127.0.0.1", 0u16) else { return .None }
+    .Some(BloodKitDaemon.new(host, listen_fd, port))
+}
+
+priv fn nk_worker_claims(tenant_id: str, identity: str) -> AuthClaims {
+    let now_s = nk_now_ms() / 1000
+    AuthClaims {
+        tenant_id: tenant_id.clone(),
+        api_key: "nk-key-$tenant_id",
+        identity: identity.clone(),
+        name: identity.clone(),
+        exp: now_s + 300,
+        nbf: now_s - 60,
+        grant: VideoGrant {
+            room_join: false, room_create: false, room_list: false, room_admin: false,
+            room: "", can_publish: false, can_subscribe: false, can_publish_data: false,
+            can_update_own_metadata: false, agent: true,
+        },
+        voice_attr: .None,
+    }
+}
+
+priv fn nk_attach_worker(mut d: BloodKitDaemon, tenant_id: str, agent_name: str, identity: str) -> i32 needs { NativeCrypto, NativeWebRtc, NativeNet } {
+    let idx = d.conns.len()
+    let .Some(client) = net_connect_ipv4("127.0.0.1", d.bound_port) else { return -1 }
+    d.step(2000)
+    assert d.conns.len() == idx + 1
+    let claims = nk_worker_claims(tenant_id, identity)
+    d.conns[idx].phase = .AgentWs
+    d.conns[idx].claims = .Some(claims.clone())
+    d.conns[idx].participant_sid = "PA_nk_$idx"
+    d.conns[idx].tenant_id = claims.tenant_id.clone()
+    d.conns[idx].identity = claims.identity.clone()
+    d.conns[idx].agent_registered = true
+    d.conns[idx].agent_name = agent_name.clone()
+    client
+}
+
+priv fn nk_create_dispatch(mut d: BloodKitDaemon, tenant_id: str, room: str, agent_name: str, visitor: str, now_ms: u64) -> str {
+    let created = d.host.dispatches.create_dispatch(DispatchRequest {
+        tenant_id: tenant_id.clone(),
+        room_name: room.clone(),
+        agent_name: agent_name.clone(),
+        metadata_json: nk_meta("guide-$room", visitor),
+    }, now_ms)
+    let .Some(job) = created else { assert false; return "" }
+    job.dispatch_id
+}
+
+priv fn nk_dispatch_state(d: BloodKitDaemon, tenant_id: str, room: str, id: str) -> Option<DispatchState> {
+    for job in d.host.dispatches.list_dispatches(tenant_id, room) {
+        if job.dispatch_id == id { return .Some(job.state) }
+    }
+    .None
+}
+
+priv fn nk_send_avail(mut d: BloodKitDaemon, idx: u64, job_id: str, available: bool, now_ms: u64) needs { NativeCrypto, NativeNet } {
+    let wire = encode_worker_message(.Availability(LkAvailabilityResp {
+        job_id: job_id.clone(),
+        available: available,
+        participant_identity: "ext-agent",
+    }))
+    handle_agent_proto_message(mut d, idx, wire.view_of(), now_ms)
+}
+
+priv fn nk_send_job_done(mut d: BloodKitDaemon, idx: u64, job_id: str, now_ms: u64) needs { NativeCrypto, NativeNet } {
+    let wire = encode_worker_message(.UpdateJob(LkUpdateJobStatus {
+        job_id: job_id.clone(),
+        status: 2u32,
+    }))
+    handle_agent_proto_message(mut d, idx, wire.view_of(), now_ms)
+}
+
+priv fn nk_close(mut d: BloodKitDaemon, clients: Vec<i32>) needs { NativeWebRtc, NativeNet } {
+    d.close_all()
+    NativeNet.close(d.listen_fd)
+    for fd in clients { NativeNet.close(fd) }
+}
+
+test "native demo config defaults off and allows at most one tenant with an agent name" {
+    let demo_default = nk_json_cfg(r#"{"tenant_id":"demo","api_key":"nk-key-demo","api_secret":"nk-fixture-secret-at-least-32-bytes-demo","agent_name":"demo-frontdesk-preview","max_rooms":8}"#)
+    let .Some(default_cfg) = parse_host_config_json(demo_default) else { assert false; return }
+    assert standalone_host(default_cfg).is_some()
+    assert !default_cfg.tenants[0].native_demo
+    let .Some(default_host) = BloodKitHost.from_config(default_cfg) else { assert false; return }
+    assert default_host.native_demo.is_none()
+    assert !default_host.uses_native_demo("demo")
+
+    let one_enabled = nk_json_cfg(r#"{"tenant_id":"demo","api_key":"nk-key-demo","api_secret":"nk-fixture-secret-at-least-32-bytes-demo","agent_name":"demo-frontdesk-preview","max_rooms":8,"native_demo":true},{"tenant_id":"bravo","api_key":"nk-key-bravo","api_secret":"nk-fixture-secret-at-least-32-bytes-bravo","agent_name":"auxiliary-agent","max_rooms":8}"#)
+    let .Some(one_cfg) = parse_host_config_json(one_enabled) else { assert false; return }
+    assert standalone_host(one_cfg).is_none()
+    assert one_cfg.tenants[0].native_demo && !one_cfg.tenants[1].native_demo
+    let .Some(one_host) = BloodKitHost.from_config(one_cfg) else { assert false; return }
+    assert one_host.uses_native_demo("demo")
+    assert !one_host.uses_native_demo("bravo")
+    assert one_host.native_demo == .Some(NativeDemoTarget {
+        tenant_id: "demo",
+        agent_name: "demo-frontdesk-preview",
+    })
+
+    let two_enabled = nk_cfg([
+        nk_tenant("demo", "demo-frontdesk-preview", true),
+        nk_tenant("bravo", "auxiliary-agent", true),
+    ])
+    let two_json = nk_json_cfg(r#"{"tenant_id":"demo","api_key":"nk-key-demo","api_secret":"nk-fixture-secret-at-least-32-bytes-demo","agent_name":"demo-frontdesk-preview","max_rooms":8,"native_demo":true},{"tenant_id":"bravo","api_key":"nk-key-bravo","api_secret":"nk-fixture-secret-at-least-32-bytes-bravo","agent_name":"auxiliary-agent","max_rooms":8,"native_demo":true}"#)
+    assert parse_host_config_json(two_json).is_none()
+    assert BloodKitHost.from_config(two_enabled).is_none()
+
+    let empty_agent = nk_cfg([nk_tenant("demo", "", true)])
+    let empty_agent_json = nk_json_cfg(r#"{"tenant_id":"demo","api_key":"nk-key-demo","api_secret":"nk-fixture-secret-at-least-32-bytes-demo","agent_name":"","max_rooms":8,"native_demo":true}"#)
+    assert parse_host_config_json(empty_agent_json).is_none()
+    assert BloodKitHost.from_config(empty_agent).is_none()
+}
+
+test "native demo claims exclusively for its tenant while external workers remain unchanged" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let .Some(d) = nk_daemon([
+            nk_tenant("demo", "demo-frontdesk-preview", true),
+            nk_tenant("bravo", "auxiliary-agent", false),
+        ]) else { assert false; return }
+        let clients: Vec<i32> = [
+            nk_attach_worker(mut d, "demo", "demo-frontdesk-preview", "demo-ext"),
+            nk_attach_worker(mut d, "bravo", "auxiliary-agent", "bravo-ext"),
+        ]
+        let t = nk_now_ms()
+        assert d.host.rooms.create_room("demo", "lobby", default_room_limits(), t)
+        assert d.host.rooms.create_room("bravo", "store", default_room_limits(), t)
+        let demo_id = nk_create_dispatch(mut d, "demo", "lobby", "demo-frontdesk-preview", "visitor-1", t)
+        let bravo_id = nk_create_dispatch(mut d, "bravo", "store", "auxiliary-agent", "shopper-1", t)
+
+        pump_webrtc_and_agents(mut d, t)
+
+        // Native Demo owns the demo job; external demo worker never receives it.
+        assert d.native_demo_jobs.len() == 1
+        let .Some(active) = d.native_demo_job_for_room("demo", "lobby") else { assert false; return }
+        assert active.job.dispatch_id == demo_id
+        assert active.job.state == .Accepted
+        assert active.display_name == "Demo"
+        assert !active.participant_sid.is_empty()
+        assert active.claimed_at_ms == t
+        assert nk_dispatch_state(d, "demo", "lobby", demo_id) == .Some(.Accepted)
+        assert d.conns[0].pending_offers.is_empty() && d.conns[0].active_jobs.is_empty()
+        assert d.host.dispatches.claim_pending_job("demo", "demo-frontdesk-preview").is_none()
+
+        // Spoofed external answers for the native job change nothing.
+        nk_send_avail(mut d, 0, demo_id, true, t + 1)
+        nk_send_avail(mut d, 0, demo_id, false, t + 2)
+        nk_send_job_done(mut d, 0, demo_id, t + 3)
+        assert d.native_demo_jobs.len() == 1
+        assert nk_dispatch_state(d, "demo", "lobby", demo_id) == .Some(.Accepted)
+        assert d.conns[0].active_jobs.is_empty()
+
+        // Default external tenant keeps the standard offer -> availability -> active_jobs flow.
+        assert d.native_demo_job_for_room("bravo", "store").is_none()
+        assert d.conns[1].pending_offers.len() == 1
+        assert d.conns[1].pending_offers[0].dispatch_id == bravo_id
+        nk_send_avail(mut d, 1, bravo_id, true, t + 4)
+        assert d.conns[1].pending_offers.is_empty()
+        assert d.conns[1].active_jobs.len() == 1
+        assert d.conns[1].active_jobs[0].dispatch_id == bravo_id
+        assert nk_dispatch_state(d, "bravo", "store", bravo_id) == .Some(.Accepted)
+
+        nk_close(mut d, clients)
+    }
+}
+
+test "native demo gates on room existence, deduplicates per room, runs multiple rooms, and releases cleanly" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let .Some(d) = nk_daemon([nk_tenant("demo", "demo-frontdesk-preview", true)]) else { assert false; return }
+        let clients: Vec<i32> = [nk_attach_worker(mut d, "demo", "demo-frontdesk-preview", "demo-ext")]
+        let t = nk_now_ms()
+
+        // 1. Dispatch created before room exists waits unclaimed and never leaks externally.
+        let r1_first = nk_create_dispatch(mut d, "demo", "room-1", "demo-frontdesk-preview", "v1", t)
+        pump_webrtc_and_agents(mut d, t)
+        assert d.native_demo_jobs.is_empty()
+        assert d.conns[0].pending_offers.is_empty()
+        assert nk_dispatch_state(d, "demo", "room-1", r1_first) == .Some(.Pending)
+
+        assert d.host.rooms.create_room("demo", "room-1", default_room_limits(), t + 1)
+        pump_webrtc_and_agents(mut d, t + 2)
+        assert d.native_demo_jobs.len() == 1
+        assert nk_dispatch_state(d, "demo", "room-1", r1_first) == .Some(.Accepted)
+
+        // 2. Second dispatch in the same room waits while a second room claims concurrently.
+        let r1_second = nk_create_dispatch(mut d, "demo", "room-1", "demo-frontdesk-preview", "v2", t + 3)
+        assert d.host.rooms.create_room("demo", "room-2", default_room_limits(), t + 3)
+        let r2_first = nk_create_dispatch(mut d, "demo", "room-2", "demo-frontdesk-preview", "v3", t + 3)
+        pump_webrtc_and_agents(mut d, t + 4)
+        assert d.native_demo_jobs.len() == 2
+        assert d.conns[0].pending_offers.is_empty()
+        assert nk_dispatch_state(d, "demo", "room-1", r1_second) == .Some(.Pending)
+        assert nk_dispatch_state(d, "demo", "room-2", r2_first) == .Some(.Accepted)
+
+        // 3. Explicit release is idempotent, completes the job, prevents re-claim, and frees room-1.
+        assert d.release_native_demo_job(r1_first)
+        assert !d.release_native_demo_job(r1_first)
+        assert nk_dispatch_state(d, "demo", "room-1", r1_first) == .Some(.Completed)
+        assert d.native_demo_job_for_room("demo", "room-1").is_none()
+
+        pump_webrtc_and_agents(mut d, t + 5)
+        let .Some(r1_next) = d.native_demo_job_for_room("demo", "room-1") else { assert false; return }
+        assert r1_next.job.dispatch_id == r1_second
+        assert nk_dispatch_state(d, "demo", "room-1", r1_second) == .Some(.Accepted)
+        assert d.host.dispatches.claim_pending_job("demo", "demo-frontdesk-preview").is_none()
+
+        // 4. DeleteDispatch releases while the room stays open.
+        assert d.host.dispatches.delete_dispatch("demo", r1_second)
+        pump_webrtc_and_agents(mut d, t + 6)
+        assert d.native_demo_job_for_room("demo", "room-1").is_none()
+        assert d.native_demo_job_for_room("demo", "room-2").is_some()
+
+        // 5. DeleteRoom releases the active job for that room.
+        assert d.host.rooms.delete_room("demo", "room-2")
+        pump_webrtc_and_agents(mut d, t + 7)
+        assert d.native_demo_jobs.is_empty()
+
+        // 6. expire_rooms releases an empty room's active job (claim did not join a synthetic member).
+        assert d.host.rooms.create_room("demo", "room-exp", default_room_limits(), t + 10)
+        let exp_id = nk_create_dispatch(mut d, "demo", "room-exp", "demo-frontdesk-preview", "v4", t + 10)
+        pump_webrtc_and_agents(mut d, t + 11)
+        assert d.native_demo_job_for_room("demo", "room-exp").is_some()
+        d.host.expire_rooms(t + 61_000)
+        pump_webrtc_and_agents(mut d, t + 61_000)
+        assert d.host.rooms.get_room("demo", "room-exp").is_none()
+        assert d.native_demo_jobs.is_empty()
+        assert nk_dispatch_state(d, "demo", "room-exp", exp_id) == .None
+
+        // 7. close_all releases active jobs and marks them Completed.
+        assert d.host.rooms.create_room("demo", "room-close", default_room_limits(), t + 70_000)
+        let close_id = nk_create_dispatch(mut d, "demo", "room-close", "demo-frontdesk-preview", "v5", t + 70_000)
+        pump_webrtc_and_agents(mut d, t + 70_001)
+        assert d.native_demo_job_for_room("demo", "room-close").is_some()
+        nk_close(mut d, clients)
+        assert d.native_demo_jobs.is_empty()
+        assert nk_dispatch_state(d, "demo", "room-close", close_id) == .Some(.Completed)
+    }
+}

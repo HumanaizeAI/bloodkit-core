@@ -1,0 +1,289 @@
+// Deterministic offline tests for HTTP/1.1, Twirp routing, RFC 6455 WebSocket, and metrics.
+namespace bloodkit_runtime
+
+test "HTTP/1.1 Twirp JSON POST parsing, header lowercasing, folding, and Bearer extraction" {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("POST /twirp/livekit.RoomService/CreateRoom HTTP/1.1\r\n")
+    raw.push_str("Host: rtc.example.test\r\n")
+    raw.push_str("Content-Type: application/json\r\n")
+    raw.push_str("Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig\r\n")
+    raw.push_str("X-Custom: first\r\n")
+    raw.push_str(" continued\r\n")
+    raw.push_str("X-Multi: one\r\n")
+    raw.push_str("x-multi: two\r\n")
+    raw.push_str("Content-Length: 21\r\n")
+    raw.push_str("\r\n")
+    raw.push_str("{\"name\":\"voice-room\"}EXTRA_TRAILING")
+
+    let .Some(req) = parse_http_request(raw.view_of()) else { assert false; return }
+    assert req.method == "POST"
+    assert req.path == "/twirp/livekit.RoomService/CreateRoom"
+    assert req.query == ""
+
+    let .Some(ct) = req.headers.get_view_str("content-type") else { assert false; return }
+    assert ct == "application/json"
+
+    let .Some(custom) = req.headers.get_view_str("x-custom") else { assert false; return }
+    assert custom == "first continued"
+
+    let .Some(multi) = req.headers.get_view_str("x-multi") else { assert false; return }
+    assert multi == "one, two"
+
+    let body_str = try { req.body.to_str()? } catch { std.Malformed { .. } => { assert false; return } }
+    assert body_str == "{\"name\":\"voice-room\"}"
+
+    let .Some(tok) = extract_bearer_token(req) else { assert false; return }
+    assert tok == "eyJhbGciOiJIUzI1NiJ9.payload.sig"
+}
+
+test "HTTP/1.1 query-param access_token extraction and truncated Content-Length rejection" {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("GET /rtc?protocol=15&access_token=jwt.token.abc&auto_subscribe=1 HTTP/1.1\r\n")
+    raw.push_str("Host: rtc.example.test\r\n")
+    raw.push_str("Upgrade: websocket\r\n\r\n")
+
+    let .Some(req) = parse_http_request(raw.view_of()) else { assert false; return }
+    assert req.method == "GET"
+    assert req.path == "/rtc"
+    assert req.query == "protocol=15&access_token=jwt.token.abc&auto_subscribe=1"
+    assert req.body.is_empty()
+
+    let .Some(tok) = extract_bearer_token(req) else { assert false; return }
+    assert tok == "jwt.token.abc"
+
+    // Agent worker WebSocket with percent-encoded query param
+    let agent_raw = std.bytes.Bytes.new()
+    agent_raw.push_str("GET /agent?access_token=tok%2E123 HTTP/1.1\r\nHost: rtc.example.test\r\n\r\n")
+    let .Some(agent_req) = parse_http_request(agent_raw.view_of()) else { assert false; return }
+    let .Some(agent_tok) = extract_bearer_token(agent_req) else { assert false; return }
+    assert agent_tok == "tok.123"
+
+    // Non-ASCII Authorization header must not trap on UTF-8 boundary
+    let utf8_auth = std.bytes.Bytes.new()
+    utf8_auth.push_str("GET /rtc HTTP/1.1\r\nAuthorization: \u{00E9}\u{00E9}\u{00E9}\u{00E9}\r\n\r\n")
+    let .Some(utf8_req) = parse_http_request(utf8_auth.view_of()) else { assert false; return }
+    assert extract_bearer_token(utf8_req).is_none()
+
+    // Truncated body must be rejected cleanly
+    let trunc = std.bytes.Bytes.new()
+    trunc.push_str("POST /twirp/livekit.RoomService/ListRooms HTTP/1.1\r\nContent-Length: 50\r\n\r\n{}")
+    assert parse_http_request(trunc.view_of()).is_none()
+}
+
+test "only an exact reconnect parameter asks for a resume" {
+    for (query, expected) in [
+        ("access_token=t&reconnect=1&sid=PA_1", true), ("reconnect=true", true), ("reconnect=0", false),
+        ("reconnect=", false), ("reconnect", false), ("reconnect=10", false), ("xreconnect=1", false),
+        ("reconnect_reason=1", false), ("device_model=a%26reconnect=1", false), ("", false),
+    ] {
+        let req = HttpRequest { method: "GET", path: "/rtc", query: query.clone(), headers: Map.new(), body: [] }
+        assert is_resume_request(req) == expected
+    }
+}
+
+test "HTTP response builders emit valid status, headers, and bodies" {
+    let txt = http_text_response(200, "OK", "ok")
+    let txt_str = try { txt.to_str()? } catch { std.Malformed { .. } => { assert false; return } }
+    assert txt_str.starts_with("HTTP/1.1 200 OK\r\n")
+    assert txt_str.contains("Content-Type: text/plain; charset=utf-8\r\n")
+    assert txt_str.contains("Content-Length: 2\r\n")
+    assert txt_str.ends_with("\r\n\r\nok")
+
+    let js = http_json_response(404, "Not Found", "{\"code\":\"not_found\"}")
+    let js_str = try { js.to_str()? } catch { std.Malformed { .. } => { assert false; return } }
+    assert js_str.starts_with("HTTP/1.1 404 Not Found\r\n")
+    assert js_str.contains("Content-Type: application/json\r\n")
+    assert js_str.contains("Content-Length: 20\r\n")
+    assert js_str.ends_with("\r\n\r\n{\"code\":\"not_found\"}")
+}
+
+test "Route classification matches LiveKit voice endpoints and 404s Egress/Ingress/SIP/WHIP" {
+    assert classify_route("GET", "/") == RouteKind.Health
+    assert classify_route("GET", "/metrics") == RouteKind.Metrics
+    assert classify_route("GET", "/rtc") == RouteKind.RtcSignal
+    assert classify_route("GET", "/rtc/validate") == RouteKind.RtcValidate
+    assert classify_route("GET", "/rtc/v1/validate") == RouteKind.NotFound
+    assert classify_route("OPTIONS", "/rtc/validate") == RouteKind.CorsPreflight
+    assert classify_route("GET", "/agent") == RouteKind.AgentWorker
+
+    assert classify_route("POST", "/twirp/livekit.RoomService/CreateRoom") == RouteKind.TwirpCreateRoom
+    assert classify_route("POST", "/twirp/livekit.RoomService/ListRooms") == RouteKind.TwirpListRooms
+    assert classify_route("POST", "/twirp/livekit.RoomService/DeleteRoom") == RouteKind.TwirpDeleteRoom
+    assert classify_route("POST", "/twirp/livekit.RoomService/ListParticipants") == RouteKind.TwirpListParticipants
+    assert classify_route("POST", "/twirp/livekit.RoomService/RemoveParticipant") == RouteKind.TwirpRemoveParticipant
+
+    assert classify_route("POST", "/twirp/livekit.AgentDispatchService/CreateDispatch") == RouteKind.TwirpCreateDispatch
+    assert classify_route("POST", "/twirp/livekit.AgentDispatchService/ListDispatch") == RouteKind.TwirpListDispatch
+    assert classify_route("POST", "/twirp/livekit.AgentDispatchService/DeleteDispatch") == RouteKind.TwirpDeleteDispatch
+
+    // Slim voice server explicitly 404s Egress, Ingress, SIP, and WHIP
+    assert classify_route("POST", "/twirp/livekit.Egress/StartRoomCompositeEgress") == RouteKind.NotFound
+    assert classify_route("POST", "/twirp/livekit.Ingress/CreateIngress") == RouteKind.NotFound
+    assert classify_route("POST", "/twirp/livekit.SIP/CreateSIPTrunk") == RouteKind.NotFound
+    assert classify_route("POST", "/whip") == RouteKind.NotFound
+    assert classify_route("POST", "/whip/room1") == RouteKind.NotFound
+
+    // Wrong methods return NotFound
+    assert classify_route("GET", "/twirp/livekit.RoomService/CreateRoom") == RouteKind.NotFound
+    assert classify_route("POST", "/metrics") == RouteKind.NotFound
+    assert classify_route("DELETE", "/") == RouteKind.NotFound
+}
+
+test "RFC 6455 WebSocket upgrade response computes official OpenSSL Sec-WebSocket-Accept" {
+    provide { NativeCrypto } {
+        let .Some(resp) = http_ws_upgrade_response("dGhlIHNhbXBsZSBub25jZQ==") else {
+            assert false; return
+        }
+        let s = try { resp.to_str()? } catch { std.Malformed { .. } => { assert false; return } }
+        assert s.starts_with("HTTP/1.1 101 Switching Protocols\r\n")
+        assert s.contains("Upgrade: websocket\r\n")
+        assert s.contains("Connection: Upgrade\r\n")
+        assert s.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n")
+
+        assert http_ws_upgrade_response("   ").is_none()
+    }
+}
+
+test "RFC 6455 WebSocket frame encode and decode for small, medium, masked, and truncated frames" {
+    let key: [u8; 4] = [0x37u8, 0xFAu8, 0x21u8, 0x3Du8]
+
+    // Small unmasked Text frame (<126 bytes)
+    let small_unmasked = encode_ws_frame(WsOpcode.Text, b"Hello", false, key)
+    assert small_unmasked.len() == 7
+    let .Some((f1, c1)) = decode_ws_frame(small_unmasked.view_of()) else { assert false; return }
+    assert c1 == 7
+    assert f1.fin && !f1.masked && f1.opcode == WsOpcode.Text
+    let s1 = try { f1.payload.to_str()? } catch { std.Malformed { .. } => { assert false; return } }
+    assert s1 == "Hello"
+
+    // Small masked Binary frame (<126 bytes) with trailing bytes
+    let small_masked = encode_ws_frame(WsOpcode.Binary, b"Hello", true, key)
+    assert small_masked.len() == 11
+    // RFC 6455 Section 5.7 masked "Hello" check
+    assert small_masked[0] == 0x82u8 && small_masked[1] == 0x85u8
+    let with_extra = std.bytes.Bytes.new()
+    with_extra.push_bytes(small_masked.view_of())
+    with_extra.push_bytes(b"TAIL")
+    let .Some((f2, c2)) = decode_ws_frame(with_extra.view_of()) else { assert false; return }
+    assert c2 == 11
+    assert f2.fin && f2.masked && f2.opcode == WsOpcode.Binary
+    let s2 = try { f2.payload.to_str()? } catch { std.Malformed { .. } => { assert false; return } }
+    assert s2 == "Hello"
+
+    // Medium (>126 bytes, 16-bit extended length) unmasked and masked frames
+    let med = std.bytes.Bytes.with_capacity(300)
+    let i: u64 = 0
+    while i < 300 {
+        med.push_byte(((i * 7 + 3) & 255).to_u8())
+        i = i + 1
+    }
+    let med_unmasked = encode_ws_frame(WsOpcode.Binary, med.view_of(), false, key)
+    assert med_unmasked.len() == 4 + 300
+    assert (med_unmasked[1] & 0x7Fu8) == 126u8
+    let .Some((f3, c3)) = decode_ws_frame(med_unmasked.view_of()) else { assert false; return }
+    assert c3 == 304 && !f3.masked && f3.payload.len() == 300
+    assert f3.payload[0] == med.byte(0) && f3.payload[299] == med.byte(299)
+
+    let med_masked = encode_ws_frame(WsOpcode.Binary, med.view_of(), true, key)
+    assert med_masked.len() == 8 + 300
+    assert med_masked[1] == (0x80u8 | 126u8)
+    let .Some((f4, c4)) = decode_ws_frame(med_masked.view_of()) else { assert false; return }
+    assert c4 == 308 && f4.masked && f4.payload.len() == 300
+    let j: u64 = 0
+    while j < 300 {
+        assert f4.payload[j] == med.byte(j)
+        j = j + 1
+    }
+
+    // Large (>65535 bytes, 64-bit extended length) unmasked frame
+    let large = Vec.filled<u8>(65540, 0xABu8)
+    let large_enc = encode_ws_frame(WsOpcode.Binary, large.view_of(), false, key)
+    assert large_enc.len() == 10 + 65540
+    assert (large_enc[1] & 0x7Fu8) == 127u8
+    let .Some((fl, cl)) = decode_ws_frame(large_enc.view_of()) else { assert false; return }
+    assert cl == 65550 && !fl.masked && fl.payload.len() == 65540
+    assert fl.payload[0] == 0xABu8 && fl.payload[65539] == 0xABu8
+
+    // Control frames: Ping / Pong / Close
+    let ping = encode_ws_frame(WsOpcode.Ping, b"hb", false, key)
+    let .Some((fp, cp)) = decode_ws_frame(ping.view_of()) else { assert false; return }
+    assert cp == 4 && fp.opcode == WsOpcode.Ping && fp.payload.len() == 2
+
+    let pong = encode_ws_frame(WsOpcode.Pong, b"hb", true, key)
+    let .Some((fpo, cpo)) = decode_ws_frame(pong.view_of()) else { assert false; return }
+    assert cpo == 8 && fpo.opcode == WsOpcode.Pong && fpo.payload.len() == 2
+
+    let close = encode_ws_frame(WsOpcode.Close, b"", false, key)
+    let .Some((fc, cc)) = decode_ws_frame(close.view_of()) else { assert false; return }
+    assert cc == 2 && fc.opcode == WsOpcode.Close && fc.payload.is_empty()
+
+    // Truncated frames rejected cleanly
+    assert decode_ws_frame(b"").is_none()
+    assert decode_ws_frame(small_unmasked.view_of()[..6]).is_none()
+    assert decode_ws_frame(med_masked.view_of()[..10]).is_none()
+    assert decode_ws_frame(med_masked.view_of()[..307]).is_none()
+}
+
+test "Prometheus metrics exposition renders all BloodKit runtime gauges and counters" {
+    let snap = RuntimeMetricsSnapshot {
+        red_primary: 101,
+        red_extract: 22,
+        red_recovered_blocks: 9,
+        red_history: 101,
+        red_encode: 44,
+        playout_delay_pack: 15,
+        playout_delay_unpack: 16,
+        seq_observe: 500,
+        rooms_active: 3,
+        participants_active: 6,
+        dispatches_total: 12,
+        webrtc_sessions_active: 4,
+        srtp_packets_protected: 1200,
+        srtp_packets_unprotected: 1180,
+        traps: 0,
+    }
+    let text = render_prometheus(snap)
+    assert text.contains("bloodkit_enabled 1\n")
+    assert text.contains("bloodkit_runtime_go_free 1\n")
+    assert text.contains("bloodkit_packet_ops_total{op=\"red_primary\"} 101\n")
+    assert text.contains("bloodkit_packet_ops_total{op=\"red_extract\"} 22\n")
+    assert text.contains("bloodkit_packet_ops_total{op=\"red_recovered_blocks\"} 9\n")
+    assert text.contains("bloodkit_packet_ops_total{op=\"red_history\"} 101\n")
+    assert text.contains("bloodkit_packet_ops_total{op=\"red_encode\"} 44\n")
+    assert text.contains("bloodkit_packet_ops_total{op=\"playout_delay_pack\"} 15\n")
+    assert text.contains("bloodkit_packet_ops_total{op=\"playout_delay_unpack\"} 16\n")
+    assert text.contains("bloodkit_packet_ops_total{op=\"seq_observe\"} 500\n")
+    assert text.contains("bloodkit_rooms_active 3\n")
+    assert text.contains("bloodkit_participants_active 6\n")
+    assert text.contains("bloodkit_dispatches_total 12\n")
+    assert text.contains("bloodkit_webrtc_sessions_active 4\n")
+    assert text.contains("bloodkit_srtp_packets_protected_total 1200\n")
+    assert text.contains("bloodkit_srtp_packets_unprotected_total 1180\n")
+    assert text.contains("bloodkit_traps_total 0\n")
+}
+
+test "Constant-time Basic Auth verification accepts valid credentials and rejects wrong or missing auth" {
+    provide { NativeCrypto } {
+        // "metrics:s3cr3t" -> base64 "bWV0cmljczpzM2NyM3Q="
+        let ok_raw = std.bytes.Bytes.new()
+        ok_raw.push_str("GET /metrics HTTP/1.1\r\n")
+        ok_raw.push_str("Host: rtc.example.test\r\n")
+        ok_raw.push_str("Authorization: Basic bWV0cmljczpzM2NyM3Q=\r\n\r\n")
+        let .Some(ok_req) = parse_http_request(ok_raw.view_of()) else { assert false; return }
+        assert verify_basic_auth(ok_req, "metrics", "s3cr3t")
+        assert !verify_basic_auth(ok_req, "metrics", "wrong-pass")
+        assert !verify_basic_auth(ok_req, "other-user", "s3cr3t")
+
+        // Missing Authorization header
+        let missing_raw = std.bytes.Bytes.new()
+        missing_raw.push_str("GET /metrics HTTP/1.1\r\nHost: rtc.example.test\r\n\r\n")
+        let .Some(missing_req) = parse_http_request(missing_raw.view_of()) else { assert false; return }
+        assert !verify_basic_auth(missing_req, "metrics", "s3cr3t")
+
+        // Non-Basic Authorization scheme
+        let bearer_raw = std.bytes.Bytes.new()
+        bearer_raw.push_str("GET /metrics HTTP/1.1\r\nAuthorization: Bearer bWV0cmljczpzM2NyM3Q=\r\n\r\n")
+        let .Some(bearer_req) = parse_http_request(bearer_raw.view_of()) else { assert false; return }
+        assert !verify_basic_auth(bearer_req, "metrics", "s3cr3t")
+    }
+}

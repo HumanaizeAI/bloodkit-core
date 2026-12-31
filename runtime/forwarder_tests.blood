@@ -1,0 +1,279 @@
+// Offline tests with synthetic packets for RTP framing and the media forwarder.
+namespace bloodkit_runtime
+
+// A distinct synthetic Opus payload per packet index.
+fn opus_bytes(i: u64) -> Vec<u8> {
+    [0xF8, i.to_u8(), (i * 7 + 1).to_u8()]
+}
+
+fn media(codec: AudioCodec, seq: u16, ts: u32, move payload: Vec<u8>) -> RtpFrame {
+    RtpFrame {
+        payload_type: if codec == .Red { red_payload_type() } else { opus_payload_type() },
+        sequence_number: seq,
+        timestamp: ts,
+        ssrc: 42,
+        marker: false,
+        codec: codec,
+        payload: payload,
+        playout_delay_min_ms: .None,
+        playout_delay_max_ms: .None,
+    }
+}
+
+fn listener(id: str, codec: AudioCodec, playout_ext_id: u8) -> SubscriberTrack {
+    SubscriberTrack { subscriber_id: id.clone(), codec: codec, playout_ext_id: playout_ext_id, out_seq: 0 }
+}
+
+// RFC 2198 payload for packet `i` carrying packets i-2 and i-1, 960 ticks apart.
+fn red_bytes(i: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let depth = std.num.min(i, 2u64)
+    for j in 0..depth {
+        let back = depth - j
+        let len = opus_bytes(i - back).len()
+        let .Some(header) = bloodkit.red_header(111, (back * 960).to_u16(), len.to_u16()) else {
+            assert false
+            return []
+        }
+        out.push_bytes(header)
+    }
+    out.push_byte(111)
+    for j in 0..depth {
+        out.push_bytes(opus_bytes(i - (depth - j)))
+    }
+    out.push_bytes(opus_bytes(i))
+    out.into_vec()
+}
+
+fn same_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+test "RTP round trip keeps header fields and the playout delay extension" {
+    let frame = media(.Opus, 65535, 4294967000, opus_bytes(3))
+    frame.marker = true
+    frame.playout_delay_min_ms = .Some(100)
+    frame.playout_delay_max_ms = .Some(2000)
+
+    let .Some(raw) = marshal_rtp(frame, default_playout_ext_id()) else { assert false; return }
+    let .Some(packed) = bloodkit.pack_delay(bloodkit.Delay { min_ms: 100, max_ms: 2000 }) else {
+        assert false
+        return
+    }
+    assert raw[0] == 0x90 && raw[12] == 0xBE && raw[13] == 0xDE && raw[15] == 1
+    assert raw[16] == 0x52 && same_bytes(raw[17..20], packed)
+
+    let .Some(parsed) = parse_rtp(raw) else { assert false; return }
+    assert parsed.payload_type == 111 && parsed.codec == .Opus && parsed.marker
+    assert parsed.sequence_number == 65535 && parsed.timestamp == 4294967000 && parsed.ssrc == 42
+    assert same_bytes(parsed.payload, frame.payload)
+    assert (parsed.playout_delay_min_ms ?? 0) == 100 && (parsed.playout_delay_max_ms ?? 0) == 2000
+
+    // A negotiated id is honoured, and another id is never mistaken for it.
+    let .Some(other) = marshal_rtp(frame, 9) else { assert false; return }
+    let .Some(found) = parse_rtp_with_ext_id(other, 9) else { assert false; return }
+    assert (found.playout_delay_max_ms ?? 0) == 2000
+    let .Some(ignored) = parse_rtp(other) else { assert false; return }
+    assert ignored.playout_delay_min_ms is .None
+
+    // Id 0 means not negotiated.
+    let .Some(plain) = marshal_rtp(frame, 0) else { assert false; return }
+    assert plain.len() == 12 + frame.payload.len() && plain[0] == 0x80
+
+    assert marshal_rtp(frame, 15) is .None
+    frame.playout_delay_max_ms = .None
+    assert marshal_rtp(frame, 5) is .None
+    frame.playout_delay_max_ms = .Some(40960)
+    assert marshal_rtp(frame, 5) is .None
+}
+
+test "RTP parser skips CSRCs, other extensions and padding, and rejects malformed input" {
+    // V=2 P X CC=1, PT 63, one CSRC, audio-level element, padding byte, playout delay id 5.
+    let raw: [u8; 33] = [
+        0xB1, 63, 0, 7, 0, 0, 0, 9, 0, 0, 0, 42,
+        1, 2, 3, 4,
+        0xBE, 0xDE, 0, 2,
+        0x10, 0x7F, 0x00, 0x52, 0x00, 0xA0, 0x14, 0,
+        111, 0xF8,
+        0, 0, 3,
+    ]
+    let .Some(frame) = parse_rtp(raw) else { assert false; return }
+    assert frame.codec == .Red && frame.sequence_number == 7 && frame.timestamp == 9
+    assert frame.payload.len() == 2 && frame.payload[0] == 111 && frame.payload[1] == 0xF8
+    assert (frame.playout_delay_min_ms ?? 0) == 100 && (frame.playout_delay_max_ms ?? 0) == 200
+
+    assert parse_rtp(raw[..11]) is .None
+    assert parse_rtp(raw[..15]) is .None
+    assert parse_rtp(raw[..19]) is .None
+    assert parse_rtp(raw[..27]) is .None
+    let version_one: [u8; 12] = [0x40, 111, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1]
+    assert parse_rtp(version_one) is .None
+    let oversized_padding: [u8; 13] = [0xA0, 111, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 2]
+    assert parse_rtp(oversized_padding) is .None
+    let rtcp_sender_report: [u8; 12] = [0x80, 200, 0, 6, 0, 0, 0, 1, 0, 0, 0, 0]
+    assert parse_rtp(rtcp_sender_report) is .None
+}
+
+test "RED to Opus recovers two of every three lost packets across sequence rollover" {
+    let room = RoomForwarder.new("tenant-a", "lobby")
+    room.subscribe(listener("agent", .Opus, 0))
+
+    let got: Vec<RtpFrame> = []
+    for i in 0..16u64 {
+        if i % 3 == 0 {
+            let seq = ((65530 + i) % 65536).to_u16()
+            let ts = ((4294963456u64 + i * 960) % 4294967296).to_u32()
+            for delivered in room.forward_rtp("caller", media(.Red, seq, ts, red_bytes(i))) {
+                assert delivered.subscriber_id == "agent"
+                got.push(delivered.frame.clone())
+            }
+        }
+    }
+
+    assert got.len() == 16
+    for i in 0..16u64 {
+        assert got[i].sequence_number == ((65530 + i) % 65536).to_u16()
+        assert got[i].timestamp == ((4294963456u64 + i * 960) % 4294967296).to_u32()
+        assert got[i].payload_type == 111 && got[i].codec == .Opus
+        assert same_bytes(got[i].payload, opus_bytes(i))
+    }
+    let stats = room.stats()
+    assert stats.red_recovered_blocks == 10
+    assert stats.red_history_ops == 6 && stats.red_primary_ops == 1 && stats.red_extract_ops == 5
+    assert stats.seq_observe_ops == 6 && stats.forwarded_packets == 16
+    assert stats.inversions_dropped == 0 && stats.dropped_packets == 0
+}
+
+test "short RED silence frame with a backwards timestamp is dropped" {
+    let room = RoomForwarder.new("tenant-a", "lobby")
+    room.subscribe(listener("agent", .Opus, 0))
+    let silence: [u8; 4] = [111, 0xF8, 0xFF, 0xFE]
+
+    assert room.forward_rtp("caller", media(.Red, 100, 9600, silence.to_vec())).len() == 1
+    assert room.forward_rtp("caller", media(.Red, 101, 8640, silence.to_vec())).len() == 0
+    assert room.stats().inversions_dropped == 1
+    assert room.forward_rtp("caller", media(.Red, 102, 11520, silence.to_vec())).len() == 1
+    assert room.stats().inversions_dropped == 1
+}
+
+test "malformed RED is dropped without marking the sequence as received" {
+    let room = RoomForwarder.new("tenant-a", "lobby")
+    room.subscribe(listener("agent", .Opus, 0))
+    assert room.forward_rtp("caller", media(.Red, 1, 960, red_bytes(0))).len() == 1
+    let truncated: Vec<u8> = [239, 15, 0]
+    assert room.forward_rtp("caller", media(.Red, 2, 1920, truncated)).len() == 0
+    assert room.stats().dropped_packets == 1
+    assert room.forward_rtp("caller", media(.Red, 2, 1920, red_bytes(1))).len() == 1
+}
+
+test "Opus to RED carries two redundant blocks that decode to the original frames" {
+    let room = RoomForwarder.new("tenant-a", "lobby")
+    room.subscribe(listener("browser", .Red, 0))
+    let empty = bloodkit.RedBlock {
+        payload_type: 0, is_primary: 0, seq_delta: 0, ts_offset: 0, data_offset: 0, data_len: 0,
+    }
+
+    for i in 0..4u64 {
+        let seq = ((65534 + i) % 65536).to_u16()
+        let out = room.forward_rtp("agent", media(.Opus, seq, (i * 960).to_u32(), opus_bytes(i)))
+        assert out.len() == 1
+        assert out[0].frame.codec == .Red && out[0].frame.payload_type == 63
+        assert out[0].frame.sequence_number == seq
+
+        let blocks: [bloodkit.RedBlock; 3] = [empty, empty, empty]
+        let .Ok(count) = bloodkit.extract_blocks(out[0].frame.payload, 3, mut blocks) else {
+            assert false
+            return
+        }
+        let depth = std.num.min(i, 2u64)
+        assert count.to_u64() == depth + 1
+        for j in 0..count.to_u64() {
+            let block = blocks[j]
+            let back = depth - j
+            let from = block.data_offset.to_u64()
+            assert block.payload_type == 111
+            assert block.seq_delta.to_u64() == back && block.ts_offset.to_u64() == back * 960
+            assert same_bytes(out[0].frame.payload[from..from + block.data_len.to_u64()], opus_bytes(i - back))
+        }
+    }
+    assert room.stats().red_encode_ops == 5
+
+    // Sequence 3 never arrived, so no predecessor can be placed safely.
+    let gapped = room.forward_rtp("agent", media(.Opus, 4, 5760, opus_bytes(9)))
+    let .Ok(primary) = bloodkit.parse_primary(gapped[0].frame.payload) else { assert false; return }
+    assert primary.redundant_blocks == 0
+
+    // A silence gap too long for the 14-bit offset drops the redundancy.
+    let resumed = room.forward_rtp("agent", media(.Opus, 5, 100000, opus_bytes(10)))
+    let .Ok(alone) = bloodkit.parse_primary(resumed[0].frame.payload) else { assert false; return }
+    assert alone.redundant_blocks == 0
+}
+
+test "matching codec forwards reordered packets, drops duplicates and never echoes" {
+    let room = RoomForwarder.new("tenant-a", "lobby")
+    room.subscribe(listener("caller", .Opus, 0))
+    room.subscribe(listener("agent", .Opus, 0))
+
+    for seq in [10u16, 12, 11] {
+        let out = room.forward_rtp("caller", media(.Opus, seq, seq.to_u32() * 960, opus_bytes(1)))
+        assert out.len() == 1 && out[0].subscriber_id == "agent"
+        assert out[0].frame.sequence_number == seq
+    }
+    assert room.forward_rtp("caller", media(.Opus, 11, 10560, opus_bytes(1))).len() == 0
+    assert room.stats().dropped_packets == 1 && room.stats().seq_observe_ops == 4
+    let .Some(track) = room.subscriber("agent") else { assert false; return }
+    assert track.out_seq == 11
+
+    // A reconnect brings a new SSRC and may restart at a lower sequence.
+    let again = media(.Opus, 1, 960, opus_bytes(1))
+    again.ssrc = 43
+    assert room.forward_rtp("caller", again).len() == 1
+
+    room.remove_participant("agent")
+    assert room.forward_rtp("caller", media(.Opus, 13, 12480, opus_bytes(1))).len() == 0
+}
+
+test "playout delay is clamped for negotiated subscribers and stripped for others" {
+    let room = RoomForwarder.new("tenant-a", "lobby")
+    room.subscribe(listener("negotiated", .Opus, 3))
+    room.subscribe(listener("plain", .Opus, 0))
+    let frame = media(.Opus, 1, 960, opus_bytes(1))
+    frame.playout_delay_min_ms = .Some(105)
+    frame.playout_delay_max_ms = .Some(65535)
+
+    let out = room.forward_rtp("caller", frame)
+    assert out.len() == 2
+    assert (out[0].frame.playout_delay_max_ms ?? 0) == 40950
+    assert marshal_rtp(out[0].frame, 3) is .Some(_)
+    assert out[1].frame.playout_delay_min_ms is .None
+    assert room.stats().playout_delay_ops == 1
+}
+
+test "simultaneous tenants with the same room and sender names stay isolated" {
+    let registry = ForwarderRegistry.new()
+    registry.subscribe("tenant-a", "lobby", listener("agent-a", .Opus, 0))
+    registry.subscribe("tenant-b", "lobby", listener("agent-b", .Opus, 0))
+    registry.subscribe("tenant-a", "other", listener("agent-other", .Opus, 0))
+
+    for seq in 1u16..=3 {
+        let ts = seq.to_u32() * 960
+        let a = registry.forward_rtp("tenant-a", "lobby", "caller", media(.Opus, seq, ts, opus_bytes(1)))
+        let b = registry.forward_rtp("tenant-b", "lobby", "caller", media(.Opus, seq, ts, opus_bytes(2)))
+        assert a.len() == 1 && a[0].subscriber_id == "agent-a"
+        assert same_bytes(a[0].frame.payload, opus_bytes(1))
+        assert b.len() == 1 && b[0].subscriber_id == "agent-b"
+        assert same_bytes(b[0].frame.payload, opus_bytes(2))
+    }
+    assert registry.forward_rtp("tenant-c", "lobby", "caller", media(.Opus, 4, 3840, opus_bytes(1))).len() == 0
+    assert registry.room("tenant-c", "lobby") is .None
+
+    assert registry.stats().forwarded_packets == 6
+    registry.remove_room("tenant-a", "lobby")
+    assert registry.room("tenant-a", "lobby") is .None
+    assert registry.room("tenant-b", "lobby") is .Some(_)
+    assert registry.stats().forwarded_packets == 6
+}

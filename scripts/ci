@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export LC_ALL=C TZ=UTC BLOOD_NO_VERDICT_CACHE=1 PYTHONDONTWRITEBYTECODE=1
+if [[ ${1:-} != --recording ]]; then
+  exec python3 scripts/ci_failures.py bash "$0" --recording
+fi
+python3 - <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, "scripts")
+import update_pstack as ps
+ps._verify_install(Path(".pstack/plugin"), ps.load_pin())
+PY
+python3 scripts/lint_native.py
+python3 scripts/tests/test_native_lint.py
+python3 scripts/tests/test_ci_failures.py
+blood --version | grep -F 'blood 0.0.26 ('
+blood check
+blood lint
+blood test --offline --engine vm -k 'bloodkit.'
+scripts/ci-transport
+blood test --offline --engine native

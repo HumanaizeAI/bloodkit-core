@@ -1,0 +1,2919 @@
+// Go-free BloodKit RTC host and concurrent multi-connection daemon:
+// owns tenants, rooms, dispatches, SFU RTP/RED/RTCP forwarding, real libjuice/ICE-TCP +
+// OpenSSL DTLS 1.2 + libsrtp2 + libusrsctp WebRTC sessions, Twirp JSON/protobuf API,
+// binary protobuf LiveKit /rtc and /agent signaling, and authenticated Prometheus metrics.
+namespace bloodkit_runtime
+
+@derive(std.Json)
+pub struct HostTenantJson {
+    pub tenant_id: str,
+    pub api_key: str,
+    pub api_secret: str,
+    pub agent_name: str,
+    pub max_rooms: u64,
+    // Serves agent_name in process, as Demo.
+    pub native_demo: bool = false,
+    // Serves auxiliary-agent in process, as Aux. It must be one of this tenant's two names.
+    pub native_aux: bool = false,
+    // Lets a second agent, external or native, serve this tenant under its own name.
+    pub secondary_agent_name: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct HostConfigJson {
+    pub bind_host: str,
+    pub http_port: u16,
+    pub metrics_user: str,
+    pub metrics_pass: str,
+    pub node_ip: str,
+    pub tenants: Vec<HostTenantJson>,
+    // Signaling URL given to dispatched workers, e.g. wss://rtc.example.com. Plain ws:// is
+    // accepted for loopback only, because the assignment and its token travel to this URL.
+    pub public_url: str = "",
+}
+
+@derive(std.Json)
+struct CreateRoomBody {
+    name: str,
+    @std.Json(alias: "emptyTimeout") empty_timeout: u64 = 60,
+    @std.Json(alias: "departureTimeout") departure_timeout: u64 = 20,
+    @std.Json(alias: "maxParticipants") max_participants: u64 = 2,
+}
+
+@derive(std.Json)
+struct DeleteRoomBody {
+    room: str,
+}
+
+@derive(std.Json)
+struct RemoveParticipantBody {
+    room: str,
+    identity: str,
+}
+
+@derive(std.Json)
+struct CreateDispatchBody {
+    room: str,
+    @std.Json(alias: "agentName") agent_name: str,
+    metadata: str = "",
+}
+
+@derive(std.Json)
+struct ListDispatchBody {
+    room: str = "",
+    @std.Json(alias: "dispatchId") dispatch_id: str = "",
+}
+
+@derive(std.Json)
+struct DeleteDispatchBody {
+    @std.Json(alias: "dispatchId") dispatch_id: str,
+    room: str = "",
+}
+
+@derive(std.Json)
+struct SignalInbound {
+    kind: str,
+    sdp: str = "",
+    candidate: str = "",
+    topic: str = "",
+    payload: str = "",
+    epoch: u64 = 0,
+    metadata: str = "",
+}
+
+@derive(Copy, std.Json)
+struct EpochPayloadJson {
+    epoch: u64 = 0,
+}
+
+fn extract_epoch_from_payload(topic: str, payload: [u8]) -> u64 {
+    if !topic.starts_with("concierge.") { return 0u64 }
+    let .Some(s) = body_as_str(payload) else { return 0u64 }
+    match try { std.json.decode<EpochPayloadJson>(s)? } {
+        .Ok(ep) => ep.epoch,
+        .Err(_) => 0u64,
+    }
+}
+
+@derive(std.Json)
+struct IceCandidateInitJson {
+    candidate: str = "",
+}
+
+@derive(std.Eq)
+pub struct NativeDemoTarget {
+    pub tenant_id: str,
+    pub agent_name: str,
+}
+
+@derive(Copy, std.Eq)
+pub enum NativeRole {
+    Demo,
+    Aux,
+}
+
+pub fn NativeRole.display_name(role: NativeRole) -> str {
+    match role {
+        .Demo => "Demo",
+        .Aux => "Aux",
+    }
+}
+
+const AUX_AGENT_NAME: str = "auxiliary-agent"
+
+// The agent each role serves in process. At most one tenant may opt in to each role.
+priv struct NativeTargets {
+    demo: Option<NativeDemoTarget> = .None,
+    aux: Option<NativeDemoTarget> = .None,
+}
+
+// .None if the configuration is invalid.
+priv fn select_native_targets(tenants: Vec<HostTenantJson>) -> Option<NativeTargets> {
+    let targets = NativeTargets {}
+    for t in tenants {
+        if t.native_demo {
+            if t.agent_name.is_empty() || targets.demo.is_some() { return .None }
+            // Only a tenant whose sole agent is auxiliary-agent may run it as Demo.
+            if t.agent_name == AUX_AGENT_NAME && (t.native_aux || t.secondary_agent_name.is_some()) { return .None }
+            targets.demo = .Some(NativeDemoTarget {
+                tenant_id: t.tenant_id.clone(),
+                agent_name: t.agent_name.clone(),
+            })
+        }
+        if t.native_aux {
+            let named = t.agent_name == AUX_AGENT_NAME || t.secondary_agent_name == .Some(AUX_AGENT_NAME)
+            if !named || targets.aux.is_some() { return .None }
+            targets.aux = .Some(NativeDemoTarget {
+                tenant_id: t.tenant_id.clone(),
+                agent_name: AUX_AGENT_NAME,
+            })
+        }
+    }
+    .Some(targets)
+}
+
+priv fn has_valid_agent_names(t: HostTenantJson) -> bool {
+    let .Some(secondary) = t.secondary_agent_name else { return true }
+    !t.agent_name.is_empty() && !secondary.is_empty() && secondary != t.agent_name
+}
+
+pub struct BloodKitHost {
+    pub bind_host: str,
+    pub http_port: u16,
+    pub metrics_user: str,
+    pub metrics_pass: str,
+    pub node_ip: str,
+    pub public_url: str,
+    pub native_demo: Option<NativeDemoTarget> = .None,
+    pub native_aux: Option<NativeDemoTarget> = .None,
+    pub tenants: TenantRegistry,
+    pub rooms: RoomStore,
+    pub dispatches: DispatchRegistry,
+    pub forwarder: ForwarderRegistry,
+    pub rooms_active: u64,
+    pub participants_active: u64,
+    pub dispatches_total: u64,
+    pub webrtc_sessions_active: u64,
+    pub srtp_packets_protected: u64,
+    pub srtp_packets_unprotected: u64,
+}
+
+pub fn BloodKitHost.uses_native_demo(h: BloodKitHost, tenant_id: str) -> bool {
+    match h.native_demo {
+        .Some(target) => target.tenant_id == tenant_id,
+        .None => false,
+    }
+}
+
+pub fn BloodKitHost.uses_native_aux(h: BloodKitHost, tenant_id: str) -> bool {
+    match h.native_aux {
+        .Some(target) => target.tenant_id == tenant_id,
+        .None => false,
+    }
+}
+
+// Whether this agent runs in process. Its jobs are never offered to an external worker.
+priv fn is_native_agent(h: BloodKitHost, tenant_id: str, agent_name: str) -> bool {
+    if agent_name == AUX_AGENT_NAME && h.uses_native_aux(tenant_id) { return true }
+    let .Some(demo) = h.native_demo else { return false }
+    h.uses_native_demo(tenant_id) && demo.agent_name == agent_name
+}
+
+priv fn is_decimal_up_to(text: str, limit: u64) -> bool {
+    if text.len() > 5 { return false }
+    match parse_decimal_u64(text) {
+        .Some(value) => value <= limit,
+        .None => false,
+    }
+}
+
+// Names such as 127.example.com are not loopback, so every IPv4 part must be a number.
+priv fn is_loopback_host(host: str) -> bool {
+    if host == "localhost" || host == "[::1]" { return true }
+    let parts = host.split(".")
+    if parts.len() != 4 || parts[0] != "127" { return false }
+    for part in parts { if !is_decimal_up_to(part, 255) { return false } }
+    true
+}
+
+// Accepts scheme://host[:port][/] only: no user info, path, query or fragment.
+priv fn is_safe_signal_url(url: str) -> bool {
+    let secure = url.starts_with("wss://")
+    if !secure && !url.starts_with("ws://") { return false }
+    let authority = if secure { url[6..].clone() } else { url[5..].clone() }
+    if authority.ends_with("/") { authority = authority[..authority.len() - 1].clone() }
+    let host = authority.clone()
+    let host_end = 0u64
+    if authority.starts_with("[") {
+        while host_end < authority.len() && authority.byte(host_end) != 93u8 { host_end += 1 }
+        if host_end == authority.len() || host_end < 3 { return false }
+        host_end += 1
+    } else {
+        while host_end < authority.len() && authority.byte(host_end) != 58u8 { host_end += 1 }
+    }
+    if host_end == 0 { return false }
+    if host_end < authority.len() {
+        if authority.byte(host_end) != 58u8 { return false }
+        let port = authority[host_end + 1..].clone()
+        if port.starts_with("0") || !is_decimal_up_to(port, 65535) { return false }
+        host = authority[..host_end].clone()
+    }
+    let bracketed = host.starts_with("[")
+    for i in 0..host.len() {
+        let b = host.byte(i)
+        let hex = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8) || (b >= 65u8 && b <= 70u8)
+        let ok = if bracketed {
+            hex || b == 58u8 || b == 46u8 || (b == 91u8 && i == 0) || (b == 93u8 && i == host.len() - 1)
+        } else {
+            hex || (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || b == 45u8 || b == 46u8
+        }
+        if !ok { return false }
+    }
+    secure || is_loopback_host(host)
+}
+
+// The URL sent with a job. Empty means none is safe to advertise: LiveKit workers then
+// use the URL they registered with, which can be a TLS proxy this host knows nothing about.
+priv fn worker_signal_url(h: BloodKitHost, port: u16) -> str {
+    if !h.public_url.is_empty() { return h.public_url.clone() }
+    if is_loopback_host(h.node_ip) { return "ws://${h.node_ip}:$port" }
+    ""
+}
+
+pub fn parse_host_config_json(text: str) -> Option<HostConfigJson> {
+    let cfg = match try { std.json.decode<HostConfigJson>(text)? } {
+        .Ok(c) => c,
+        .Err(_) => { return .None },
+    }
+    if cfg.tenants.is_empty() || cfg.metrics_pass.len() < 16
+        || (!cfg.public_url.is_empty() && !is_safe_signal_url(cfg.public_url)) {
+        return .None
+    }
+    for t in cfg.tenants {
+        if t.tenant_id.is_empty() || t.api_key.is_empty() || t.api_secret.len() < 32
+            || !has_valid_agent_names(t) {
+            return .None
+        }
+    }
+    if select_native_targets(cfg.tenants).is_none() { return .None }
+    .Some(cfg)
+}
+
+pub fn BloodKitHost.from_config(cfg: HostConfigJson) -> Option<BloodKitHost> {
+    let .Some(native) = select_native_targets(cfg.tenants) else { return .None }
+    let reg = TenantRegistry.new()
+    for t in cfg.tenants {
+        if !has_valid_agent_names(t) { return .None }
+        let tc = TenantConfig {
+            tenant_id: t.tenant_id.clone(),
+            api_key: t.api_key.clone(),
+            api_secret: t.api_secret.clone(),
+            agent_name: t.agent_name.clone(),
+            max_rooms: if t.max_rooms == 0 { 64 } else { t.max_rooms },
+            secondary_agent_name: t.secondary_agent_name.clone(),
+        }
+        if !reg.register(tc) {
+            return .None
+        }
+    }
+    let rooms = RoomStore.new(reg)
+    let dispatches = DispatchRegistry.new(reg)
+    .Some(BloodKitHost {
+        bind_host: cfg.bind_host.clone(),
+        http_port: cfg.http_port,
+        metrics_user: cfg.metrics_user.clone(),
+        metrics_pass: cfg.metrics_pass.clone(),
+        node_ip: cfg.node_ip.clone(),
+        public_url: cfg.public_url.clone(),
+        native_demo: native.demo,
+        native_aux: native.aux,
+        tenants: reg,
+        rooms: rooms,
+        dispatches: dispatches,
+        forwarder: ForwarderRegistry.new(),
+        rooms_active: 0u64,
+        participants_active: 0u64,
+        dispatches_total: 0u64,
+        webrtc_sessions_active: 0u64,
+        srtp_packets_protected: 0u64,
+        srtp_packets_unprotected: 0u64,
+    })
+}
+
+pub fn BloodKitHost.metrics_snapshot(h: BloodKitHost) -> RuntimeMetricsSnapshot {
+    let fs = h.forwarder.stats()
+    RuntimeMetricsSnapshot {
+        red_primary: fs.red_primary_ops,
+        red_extract: fs.red_extract_ops,
+        red_recovered_blocks: fs.red_recovered_blocks,
+        red_history: fs.red_history_ops,
+        red_encode: fs.red_encode_ops,
+        playout_delay_pack: fs.playout_delay_ops,
+        playout_delay_unpack: fs.playout_delay_ops,
+        seq_observe: fs.seq_observe_ops,
+        rooms_active: h.rooms_active,
+        participants_active: h.participants_active,
+        dispatches_total: h.dispatches_total,
+        webrtc_sessions_active: h.webrtc_sessions_active,
+        srtp_packets_protected: h.srtp_packets_protected,
+        srtp_packets_unprotected: h.srtp_packets_unprotected,
+        traps: 0u64,
+    }
+}
+
+fn body_as_str(body: [u8]) -> Option<str> {
+    match try { std.text.from_utf8_slice(body)? } {
+        .Ok(s) => .Some(s),
+        .Err(_) => .None,
+    }
+}
+
+fn is_protobuf_request(req: HttpRequest) -> bool {
+    match req.headers.get_view_str("content-type") {
+        .Some(ct) => ct.contains("application/protobuf"),
+        .None => false,
+    }
+}
+
+fn authorize_request(h: BloodKitHost, req: HttpRequest, now_ms: u64) -> Option<AuthClaims> needs { NativeCrypto } {
+    let .Some(tok) = extract_bearer_token(req) else { return .None }
+    verify_hs256_jwt(h.tenants, tok, now_ms / 1000)
+}
+
+// LiveKit limits room admin to exactly the room named in the credential.
+priv fn BloodKitHost.clear_room_state(mut h: BloodKitHost, tenant_id: str, room_name: str) {
+    h.forwarder.remove_room(tenant_id, room_name)
+    for job in h.dispatches.list_dispatches(tenant_id, room_name) {
+        let _ = h.dispatches.delete_dispatch(tenant_id, job.dispatch_id)
+    }
+    if h.rooms_active > 0 { h.rooms_active -= 1 }
+}
+
+pub fn BloodKitHost.expire_rooms(mut h: BloodKitHost, now_ms: u64) {
+    let expired = h.rooms.tick_timeouts(now_ms)
+    for key in expired {
+        let (tenant_id, room_name) = key
+        h.clear_room_state(tenant_id, room_name)
+    }
+}
+
+priv fn may_administer(claims: AuthClaims, room_name: str) -> bool {
+    claims.grant.room_admin && !room_name.is_empty() && claims.grant.room == room_name
+}
+
+fn default_lk_codecs() -> Vec<LkCodec> {
+    [
+        LkCodec { mime: "audio/opus", fmtp_line: "minptime=10;useinbandfec=1" },
+        LkCodec { mime: "audio/red", fmtp_line: "111/111" },
+    ]
+}
+
+fn default_lk_server_info() -> LkServerInfo {
+    LkServerInfo {
+        edition: 0u32,
+        version: "1.8.0",
+        protocol: 16i32,
+        r#region: "local",
+        node_id: "bloodkit-native",
+    }
+}
+
+fn json_rooms_array(names: Vec<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"rooms\":[")
+    let i = 0u64
+    for name in names {
+        if i > 0 { out.push_str(",") }
+        out.push_str("{\"sid\":")
+        out.push_str(std.json.encode("RM_${name}"))
+        out.push_str(",\"name\":")
+        out.push_str(std.json.encode(name))
+        out.push_str("}")
+        i += 1
+    }
+    out.push_str("]}")
+    match try { out.to_str()? } {
+        .Ok(s) => s,
+        .Err(_) => "{\"rooms\":[]}",
+    }
+}
+
+fn json_dispatches_array(jobs: Vec<DispatchJob>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"agent_dispatches\":[")
+    let i = 0u64
+    for j in jobs {
+        if i > 0 { out.push_str(",") }
+        out.push_str("{\"id\":")
+        out.push_str(std.json.encode(j.dispatch_id))
+        out.push_str(",\"room\":")
+        out.push_str(std.json.encode(j.room_name))
+        out.push_str(",\"agent_name\":")
+        out.push_str(std.json.encode(j.agent_name))
+        out.push_str(",\"metadata\":")
+        out.push_str(std.json.encode(j.metadata_json))
+        out.push_str("}")
+        i += 1
+    }
+    out.push_str("]}")
+    match try { out.to_str()? } {
+        .Ok(s) => s,
+        .Err(_) => "{\"agent_dispatches\":[]}",
+    }
+}
+
+fn should_use_livekit_proto_rtc(req: HttpRequest) -> bool {
+    if req.query.contains("protocol=") || req.query.contains("sdk=") || req.query.contains("auto_subscribe=") {
+        return true
+    }
+    if req.headers.get_view_str("authorization").is_some() {
+        return true
+    }
+    false
+}
+
+pub enum HttpOutcome {
+    Response { bytes: Vec<u8> },
+    WsUpgrade { response_bytes: Vec<u8>, claims: AuthClaims, is_agent: bool, proto_mode: bool },
+}
+
+pub fn BloodKitHost.handle_http(mut h: BloodKitHost, req: HttpRequest, now_ms: u64) -> HttpOutcome needs { NativeCrypto } {
+    let route = classify_route(req.method, req.path)
+    let is_pb = is_protobuf_request(req)
+    match route {
+        .Health => .Response { bytes: http_cors_text_response(200u16, "OK", "OK") },
+        .CorsPreflight => .Response { bytes: http_cors_text_response(204u16, "No Content", "") },
+        .RtcValidate => {
+            let .Some(claims) = authorize_request(h, req, now_ms) else {
+                return .Response { bytes: http_cors_text_response(401u16, "Unauthorized", "unauthorized") }
+            }
+            if !claims.grant.room_join || claims.grant.room.is_empty() {
+                return .Response { bytes: http_cors_text_response(403u16, "Forbidden", "forbidden") }
+            }
+            if claims.identity.is_empty() {
+                return .Response { bytes: http_cors_text_response(400u16, "Bad Request", "identity cannot be empty") }
+            }
+            .Response { bytes: http_cors_text_response(200u16, "OK", "OK") }
+        },
+        .Metrics => {
+            if !verify_basic_auth(req, h.metrics_user, h.metrics_pass) {
+                return .Response { bytes: http_text_response(401u16, "Unauthorized", "unauthorized") }
+            }
+            let body = render_prometheus(h.metrics_snapshot())
+            body.push(render_room_slots_prometheus(h.rooms))
+            .Response { bytes: http_text_response(200u16, "OK", body) }
+        },
+        .NotFound => .Response { bytes: http_cors_text_response(404u16, "Not Found", "not found") },
+        .TwirpCreateRoom => {
+            let .Some(claims) = authorize_request(h, req, now_ms) else {
+                return .Response { bytes: http_json_response(401u16, "Unauthorized", "{\"code\":\"unauthenticated\"}") }
+            }
+            if !claims.grant.room_create {
+                return .Response { bytes: http_json_response(403u16, "Forbidden", "{\"code\":\"permission_denied\"}") }
+            }
+            let room_name = ""
+            let empty_t = 60u64
+            let dep_t = 20u64
+            let max_p = 2u64
+            if is_pb {
+                let .Some(pb) = decode_create_room_req(req.body.view_of()) else {
+                    return .Response { bytes: http_json_response(400u16, "Bad Request", "{\"code\":\"invalid_argument\"}") }
+                }
+                room_name = pb.name
+                if pb.empty_timeout > 0 { empty_t = pb.empty_timeout.to_u64() }
+                if pb.departure_timeout > 0 { dep_t = pb.departure_timeout.to_u64() }
+                if pb.max_participants > 0 { max_p = pb.max_participants.to_u64() }
+            } else {
+                let .Some(body_s) = body_as_str(req.body.view_of()) else {
+                    return .Response { bytes: http_json_response(400u16, "Bad Request", "{\"code\":\"invalid_argument\"}") }
+                }
+                let parsed = match try { std.json.decode<CreateRoomBody>(body_s)? } {
+                    .Ok(b) => b,
+                    .Err(_) => {
+                        return .Response { bytes: http_json_response(400u16, "Bad Request", "{\"code\":\"invalid_argument\"}") }
+                    },
+                }
+                room_name = parsed.name
+                if parsed.empty_timeout > 0 { empty_t = parsed.empty_timeout }
+                if parsed.departure_timeout > 0 { dep_t = parsed.departure_timeout }
+                if parsed.max_participants > 0 { max_p = parsed.max_participants }
+            }
+            let limits = RoomLimits {
+                empty_timeout_s: empty_t,
+                departure_timeout_s: dep_t,
+                max_participants: max_p,
+            }
+            match h.rooms.try_create_room(claims.tenant_id, room_name, limits, now_ms) {
+                .Created => {},
+                .Invalid => {
+                    return .Response { bytes: http_json_response(400u16, "Bad Request", "{\"code\":\"invalid_argument\"}") }
+                },
+                .Duplicate => {
+                    return .Response { bytes: http_json_response(409u16, "Conflict", "{\"code\":\"already_exists\"}") }
+                },
+                .Full => {
+                    return .Response { bytes: http_json_response(429u16, "Too Many Requests", "{\"code\":\"resource_exhausted\"}") }
+                },
+            }
+            h.rooms_active += 1
+            if is_pb {
+                let lk_room = LkRoom {
+                    sid: "RM_${room_name}",
+                    name: room_name,
+                    empty_timeout: limits.empty_timeout_s.to_u32(),
+                    max_participants: limits.max_participants.to_u32(),
+                    creation_time: (now_ms / 1000).to_i64(),
+                    enabled_codecs: default_lk_codecs(),
+                    departure_timeout: limits.departure_timeout_s.to_u32(),
+                }
+                let wire = encode_room(lk_room)
+                return .Response { bytes: http_bytes_response(200u16, "OK", "application/protobuf", wire.view_of()) }
+            }
+            let resp = "{\"sid\":${std.json.encode("RM_${room_name}")},\"name\":${std.json.encode(room_name)},\"empty_timeout\":${limits.empty_timeout_s},\"departure_timeout\":${limits.departure_timeout_s},\"max_participants\":${limits.max_participants}}"
+            .Response { bytes: http_json_response(200u16, "OK", resp) }
+        },
+        .TwirpListRooms => {
+            let .Some(claims) = authorize_request(h, req, now_ms) else {
+                return .Response { bytes: http_json_response(401u16, "Unauthorized", "{\"code\":\"unauthenticated\"}") }
+            }
+            if !claims.grant.room_list {
+                return .Response { bytes: http_json_response(403u16, "Forbidden", "{\"code\":\"permission_denied\"}") }
+            }
+            let names = h.rooms.list_rooms(claims.tenant_id)
+            if is_pb {
+                let lk_rooms: Vec<LkRoom> = []
+                for n in names {
+                    lk_rooms.push(LkRoom { sid: "RM_${n}", name: n.clone() })
+                }
+                let wire = encode_list_rooms_resp(LkListRoomsResp { rooms: lk_rooms })
+                return .Response { bytes: http_bytes_response(200u16, "OK", "application/protobuf", wire.view_of()) }
+            }
+            .Response { bytes: http_json_response(200u16, "OK", json_rooms_array(names)) }
+        },
+        .TwirpDeleteRoom => {
+            let .Some(claims) = authorize_request(h, req, now_ms) else {
+                return .Response { bytes: http_json_response(401u16, "Unauthorized", "{\"code\":\"unauthenticated\"}") }
+            }
+            if !claims.grant.room_create {
+                return .Response { bytes: http_json_response(403u16, "Forbidden", "{\"code\":\"permission_denied\"}") }
+            }
+            let room_name = ""
+            if is_pb {
+                let .Some(pb) = decode_delete_room_req(req.body.view_of()) else {
+                    return .Response { bytes: http_json_response(400u16, "Bad Request", "{\"code\":\"invalid_argument\"}") }
+                }
+                room_name = pb.room
+            } else {
+                let .Some(body_s) = body_as_str(req.body.view_of()) else {
+                    return .Response { bytes: http_json_response(400u16, "Bad Request", "{\"code\":\"invalid_argument\"}") }
+                }
+                let parsed = match try { std.json.decode<DeleteRoomBody>(body_s)? } {
+                    .Ok(b) => b,
+                    .Err(_) => {
+                        return .Response { bytes: http_json_response(400u16, "Bad Request", "{\"code\":\"invalid_argument\"}") }
+                    },
+                }
+                room_name = parsed.room
+            }
+            if h.rooms.delete_room(claims.tenant_id, room_name) {
+                h.clear_room_state(claims.tenant_id, room_name)
+                if is_pb {
+                    return .Response { bytes: http_bytes_response(200u16, "OK", "application/protobuf", b"") }
+                }
+                return .Response { bytes: http_json_response(200u16, "OK", "{}") }
+            }
+            .Response { bytes: http_json_response(404u16, "Not Found", "{\"code\":\"not_found\"}") }
+        },
+        .TwirpCreateDispatch => {
+            let .Some(claims) = authorize_request(h, req, now_ms) else {
+                return .Response { bytes: http_json_response(401u16, "Unauthorized", "{\"code\":\"unauthenticated\"}") }
+            }
+            if !claims.grant.room_admin {
+                return .Response { bytes: http_json_response(403u16, "Forbidden", "{\"code\":\"permission_denied\"}") }
+            }
+            let room_name = ""
+            let agent_name = ""
+            let metadata_json = ""
+            if is_pb {
+                let .Some(pb) = decode_create_dispatch_req(req.body.view_of()) else {
+                    return .Response { bytes: http_json_response(400u16, "Bad Request", "{\"code\":\"invalid_argument\"}") }
+                }
+                room_name = pb.room
+                agent_name = pb.agent_name
+                metadata_json = pb.metadata
+            } else {
+                let .Some(body_s) = body_as_str(req.body.view_of()) else {
+                    return .Response { bytes: http_json_response(400u16, "Bad Request", "{\"code\":\"invalid_argument\"}") }
+                }
+                let parsed = match try { std.json.decode<CreateDispatchBody>(body_s)? } {
+                    .Ok(b) => b,
+                    .Err(_) => {
+                        return .Response { bytes: http_json_response(400u16, "Bad Request", "{\"code\":\"invalid_argument\"}") }
+                    },
+                }
+                room_name = parsed.room
+                agent_name = parsed.agent_name
+                metadata_json = parsed.metadata
+            }
+            if !may_administer(claims, room_name) {
+                return .Response { bytes: http_json_response(403u16, "Forbidden", "{\"code\":\"permission_denied\"}") }
+            }
+            let dreq = DispatchRequest {
+                tenant_id: claims.tenant_id,
+                room_name: room_name,
+                agent_name: agent_name,
+                metadata_json: metadata_json,
+            }
+            let .Some(job) = h.dispatches.create_dispatch(dreq, now_ms) else {
+                return .Response { bytes: http_json_response(400u16, "Bad Request", "{\"code\":\"invalid_argument\"}") }
+            }
+            h.dispatches_total += 1
+            if is_pb {
+                let wire = encode_agent_dispatch(LkAgentDispatch {
+                    id: job.dispatch_id,
+                    agent_name: job.agent_name,
+                    room: job.room_name,
+                    metadata: job.metadata_json,
+                })
+                return .Response { bytes: http_bytes_response(200u16, "OK", "application/protobuf", wire.view_of()) }
+            }
+            let resp = "{\"id\":${std.json.encode(job.dispatch_id)},\"room\":${std.json.encode(job.room_name)},\"agent_name\":${std.json.encode(job.agent_name)},\"metadata\":${std.json.encode(job.metadata_json)}}"
+            .Response { bytes: http_json_response(200u16, "OK", resp) }
+        },
+        .TwirpListDispatch => {
+            let .Some(claims) = authorize_request(h, req, now_ms) else {
+                return .Response { bytes: http_json_response(401u16, "Unauthorized", "{\"code\":\"unauthenticated\"}") }
+            }
+            if !claims.grant.room_admin {
+                return .Response { bytes: http_json_response(403u16, "Forbidden", "{\"code\":\"permission_denied\"}") }
+            }
+            let room_name = ""
+            if is_pb {
+                let .Some(pb) = decode_list_dispatch_req(req.body.view_of()) else {
+                    return .Response { bytes: http_json_response(400u16, "Bad Request", "{\"code\":\"invalid_argument\"}") }
+                }
+                room_name = pb.room
+            } else {
+                let .Some(body_s) = body_as_str(req.body.view_of()) else {
+                    return .Response { bytes: http_json_response(400u16, "Bad Request", "{\"code\":\"invalid_argument\"}") }
+                }
+                let parsed = match try { std.json.decode<ListDispatchBody>(body_s)? } {
+                    .Ok(b) => b,
+                    .Err(_) => {
+                        return .Response { bytes: http_json_response(400u16, "Bad Request", "{\"code\":\"invalid_argument\"}") }
+                    },
+                }
+                room_name = parsed.room
+            }
+            if !may_administer(claims, room_name) {
+                return .Response { bytes: http_json_response(403u16, "Forbidden", "{\"code\":\"permission_denied\"}") }
+            }
+            let jobs = h.dispatches.list_dispatches(claims.tenant_id, room_name)
+            if is_pb {
+                let items: Vec<LkAgentDispatch> = []
+                for j in jobs {
+                    items.push(LkAgentDispatch {
+                        id: j.dispatch_id.clone(),
+                        agent_name: j.agent_name.clone(),
+                        room: j.room_name.clone(),
+                        metadata: j.metadata_json.clone(),
+                    })
+                }
+                let wire = encode_list_dispatch_resp(LkListDispatchResp { agent_dispatches: items })
+                return .Response { bytes: http_bytes_response(200u16, "OK", "application/protobuf", wire.view_of()) }
+            }
+            .Response { bytes: http_json_response(200u16, "OK", json_dispatches_array(jobs)) }
+        },
+        .TwirpDeleteDispatch => {
+            let .Some(claims) = authorize_request(h, req, now_ms) else {
+                return .Response { bytes: http_json_response(401u16, "Unauthorized", "{\"code\":\"unauthenticated\"}") }
+            }
+            if !claims.grant.room_admin {
+                return .Response { bytes: http_json_response(403u16, "Forbidden", "{\"code\":\"permission_denied\"}") }
+            }
+            let dispatch_id = ""
+            let room_name = ""
+            if is_pb {
+                let .Some(pb) = decode_delete_dispatch_req(req.body.view_of()) else {
+                    return .Response { bytes: http_json_response(400u16, "Bad Request", "{\"code\":\"invalid_argument\"}") }
+                }
+                dispatch_id = pb.dispatch_id
+                room_name = pb.room
+            } else {
+                let .Some(body_s) = body_as_str(req.body.view_of()) else {
+                    return .Response { bytes: http_json_response(400u16, "Bad Request", "{\"code\":\"invalid_argument\"}") }
+                }
+                let parsed = match try { std.json.decode<DeleteDispatchBody>(body_s)? } {
+                    .Ok(b) => b,
+                    .Err(_) => {
+                        return .Response { bytes: http_json_response(400u16, "Bad Request", "{\"code\":\"invalid_argument\"}") }
+                    },
+                }
+                dispatch_id = parsed.dispatch_id
+                room_name = parsed.room
+            }
+            if !may_administer(claims, room_name) {
+                return .Response { bytes: http_json_response(403u16, "Forbidden", "{\"code\":\"permission_denied\"}") }
+            }
+            let in_room = for job in h.dispatches.list_dispatches(claims.tenant_id, room_name) {
+                if job.dispatch_id == dispatch_id { break true }
+            } else { false }
+            if in_room && h.dispatches.delete_dispatch(claims.tenant_id, dispatch_id) {
+                if is_pb {
+                    return .Response { bytes: http_bytes_response(200u16, "OK", "application/protobuf", b"") }
+                }
+                return .Response { bytes: http_json_response(200u16, "OK", "{}") }
+            }
+            .Response { bytes: http_json_response(404u16, "Not Found", "{\"code\":\"not_found\"}") }
+        },
+        .TwirpListParticipants => {
+            let .Some(claims) = authorize_request(h, req, now_ms) else {
+                return .Response { bytes: http_json_response(401u16, "Unauthorized", "{\"code\":\"unauthenticated\"}") }
+            }
+            let room_name = ""
+            if is_pb {
+                if decode_list_participants_req(req.body.view_of()) is .Some(pb) {
+                    room_name = pb.room
+                }
+            } else if body_as_str(req.body.view_of()) is .Some(body_s) {
+                if (try { std.json.decode<ListDispatchBody>(body_s)? }) is .Ok(b) {
+                    room_name = b.room
+                }
+            }
+            if !may_administer(claims, room_name) {
+                return .Response { bytes: http_json_response(403u16, "Forbidden", "{\"code\":\"permission_denied\"}") }
+            }
+            if is_pb {
+                let parts: Vec<LkParticipantInfo> = []
+                if h.rooms.get_room(claims.tenant_id, room_name) is .Some(r) {
+                    for p in r.participants.values_view() {
+                        parts.push(LkParticipantInfo {
+                            sid: "PA_${p.identity}",
+                            identity: p.identity.clone(),
+                            state: 2u32,
+                            metadata: p.metadata.clone(),
+                        })
+                    }
+                }
+                let wire = encode_list_participants_resp(LkListParticipantsResp { participants: parts })
+                return .Response { bytes: http_bytes_response(200u16, "OK", "application/protobuf", wire.view_of()) }
+            }
+            let count = match h.rooms.get_room(claims.tenant_id, room_name) {
+                .Some(r) => r.participants.len(),
+                .None => 0u64,
+            }
+            .Response { bytes: http_json_response(200u16, "OK", "{\"participants_count\":${count}}") }
+        },
+        .TwirpRemoveParticipant => {
+            let .Some(claims) = authorize_request(h, req, now_ms) else {
+                return .Response { bytes: http_json_response(401u16, "Unauthorized", "{\"code\":\"unauthenticated\"}") }
+            }
+            let room_name = ""
+            let identity = ""
+            if is_pb {
+                let .Some(pb) = decode_room_participant_identity(req.body.view_of()) else {
+                    return .Response { bytes: http_json_response(400u16, "Bad Request", "{\"code\":\"invalid_argument\"}") }
+                }
+                room_name = pb.room
+                identity = pb.identity
+            } else {
+                let .Some(body_s) = body_as_str(req.body.view_of()) else {
+                    return .Response { bytes: http_json_response(400u16, "Bad Request", "{\"code\":\"invalid_argument\"}") }
+                }
+                let parsed = match try { std.json.decode<RemoveParticipantBody>(body_s)? } {
+                    .Ok(b) => b,
+                    .Err(_) => {
+                        return .Response { bytes: http_json_response(400u16, "Bad Request", "{\"code\":\"invalid_argument\"}") }
+                    },
+                }
+                room_name = parsed.room
+                identity = parsed.identity
+            }
+            if !may_administer(claims, room_name) {
+                return .Response { bytes: http_json_response(403u16, "Forbidden", "{\"code\":\"permission_denied\"}") }
+            }
+            // The daemon disconnects the participant's session once its membership is gone.
+            if !h.rooms.leave_participant(claims.tenant_id, room_name, identity, now_ms) {
+                return .Response { bytes: http_json_response(404u16, "Not Found", "{\"code\":\"not_found\"}") }
+            }
+            h.forwarder.remove_participant(claims.tenant_id, room_name, identity)
+            if is_pb {
+                return .Response { bytes: http_bytes_response(200u16, "OK", "application/protobuf", b"") }
+            }
+            .Response { bytes: http_json_response(200u16, "OK", "{}") }
+        },
+        .RtcSignal => {
+            let .Some(claims) = authorize_request(h, req, now_ms) else {
+                return .Response { bytes: http_cors_text_response(401u16, "Unauthorized", "unauthorized") }
+            }
+            if !claims.grant.room_join || claims.grant.room.is_empty() {
+                return .Response { bytes: http_cors_text_response(403u16, "Forbidden", "forbidden") }
+            }
+            if claims.identity.is_empty() {
+                return .Response { bytes: http_cors_text_response(400u16, "Bad Request", "identity cannot be empty") }
+            }
+            let .Some(ws_key) = req.headers.get_view("sec-websocket-key") else {
+                return .Response { bytes: http_cors_text_response(400u16, "Bad Request", "missing sec-websocket-key") }
+            }
+            let .Some(up) = http_ws_upgrade_response(ws_key) else {
+                return .Response { bytes: http_cors_text_response(500u16, "Internal Server Error", "ws upgrade failed") }
+            }
+            let proto_mode = should_use_livekit_proto_rtc(req)
+            .WsUpgrade { response_bytes: up, claims: claims, is_agent: false, proto_mode: proto_mode }
+        },
+        .AgentWorker => {
+            let .Some(claims) = authorize_request(h, req, now_ms) else {
+                return .Response { bytes: http_cors_text_response(401u16, "Unauthorized", "unauthorized") }
+            }
+            if !claims.grant.agent {
+                return .Response { bytes: http_cors_text_response(403u16, "Forbidden", "forbidden") }
+            }
+            let .Some(ws_key) = req.headers.get_view("sec-websocket-key") else {
+                return .Response { bytes: http_cors_text_response(400u16, "Bad Request", "missing sec-websocket-key") }
+            }
+            let .Some(up) = http_ws_upgrade_response(ws_key) else {
+                return .Response { bytes: http_cors_text_response(500u16, "Internal Server Error", "ws upgrade failed") }
+            }
+            .WsUpgrade { response_bytes: up, claims: claims, is_agent: true, proto_mode: false }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Concurrent multi-connection daemon: HTTP/Twirp + binary protobuf /rtc + /agent
+// + live libjuice/ICE-TCP + OpenSSL DTLS 1.2 + libsrtp2 + libusrsctp SFU routing
+// ---------------------------------------------------------------------------
+
+@derive(Copy, std.Eq)
+priv enum ConnPhase {
+    HttpReading,
+    RtcWs,
+    AgentWs,
+}
+
+priv struct PublishedTrackState {
+    sid: str,
+    cid: str,
+    name: str,
+    source: u32,
+    mime_type: str,
+    disable_red: bool,
+    out_ssrc: u32,
+    subscriber_reported: bool = false,
+}
+
+priv struct SubTrackBinding {
+    native_version: u32 = 1,
+    audible_until_ms: u64 = 0,
+    native_speaking: bool = false,
+    publisher_sid: str,
+    publisher_identity: str,
+    track_sid: str,
+    mid: str,
+    out_ssrc: u32,
+    send_red: bool,
+    active: bool,
+    retransmit: RtpRetransmitBuffer,
+    // The subscriber's answer accepted this track.
+    negotiated: bool = false,
+    reported: bool = false,
+}
+
+pub struct PendingDcMsg {
+    pub data: Vec<u8>,
+    pub reliable: bool,
+}
+
+// Messages held for a client whose data channel cannot take them yet.
+const MAX_PENDING_DATA: u64 = 128
+
+// Send or queue. A full queue gives up lossy messages first. False means a reliable message
+// could not be kept, so the caller must end the session.
+fn deliver_data(mut queue: Vec<PendingDcMsg>, sub: Option<WebRtcSession>, data: Vec<u8>, reliable: bool) -> bool needs { NativeWebRtc } {
+    if sub is .Some(target) {
+        if queue.is_empty() && target.send_dc(data.view_of(), reliable).is_some() { return true }
+    }
+    if queue.len() >= MAX_PENDING_DATA {
+        if !reliable { return true }
+        let k = 0u64
+        while k < queue.len() && queue[k].reliable { k += 1 }
+        if k == queue.len() { return false }
+        let _ = queue.try_remove(k)
+    }
+    queue.push(PendingDcMsg { data: data.clone(), reliable })
+    true
+}
+
+fn flush_data(mut queue: Vec<PendingDcMsg>, target: WebRtcSession) needs { NativeWebRtc } {
+    while !queue.is_empty() {
+        if target.send_dc(queue[0].data.view_of(), queue[0].reliable).is_none() { break }
+        let _ = queue.try_remove(0)
+    }
+}
+
+priv struct ClientConn {
+    fd: i32,
+    closed: bool,
+    // Bytes the socket has not accepted yet, oldest first.
+    tx: std.bytes.Bytes,
+    // Set once a write was refused or cut short. Nothing may follow a partial frame.
+    tx_failed: bool,
+    phase: ConnPhase,
+    rx_buf: Vec<u8>,
+    claims: Option<AuthClaims>,
+    participant_sid: str,
+    tenant_id: str,
+    room_name: str,
+    identity: str,
+    joined_room: bool,
+    proto_mode: bool,
+    version: u32,
+    profile: Option<ParticipantProfile>,
+    pub_rtc: Option<WebRtcSession>,
+    pub_tcp_port: u16,
+    pub_sdp_ver: u64,
+    pub_remote_ufrag: str,
+    pub_playout_ext_id: u8,
+    pub_opus_pt: u8,
+    pub_red_pt: u8,
+    pub_rtcp: RtcpTracker,
+    sub_rtc: Option<WebRtcSession>,
+    sub_tcp_port: u16,
+    sub_sdp_ver: u64,
+    sub_remote_ufrag: str,
+    sub_codec: AudioCodec,
+    sub_playout_ext_id: u8,
+    sub_rtcp: RtcpTracker,
+    published_tracks: Vec<PublishedTrackState>,
+    sub_tracks: Vec<SubTrackBinding>,
+    pending_dc_out: Vec<PendingDcMsg>,
+    agent_worker_id: str,
+    agent_name: str,
+    agent_registered: bool,
+    agent_full: bool,
+    pending_offers: Vec<DispatchJob>,
+    missed_offers: Vec<str>,
+    active_jobs: Vec<DispatchJob>,
+}
+
+// A socket whose session has ended but whose last bytes, such as an HTTP response or a
+// Leave message, are still on their way out.
+priv struct DrainingSocket {
+    fd: i32,
+    tx: std.bytes.Bytes,
+    deadline_ms: u64,
+}
+
+// A client that falls this far behind is disconnected. The limit holds a 64 KB profile
+// update from each of several busy peers.
+const MAX_TX_BACKLOG: u64 = 1_048_576
+const MAX_DRAINING: u64 = 64
+const DRAIN_TIMEOUT_MS: u64 = 5000
+// These match bk_net.h.
+const NET_READ: u8 = 1u8
+const NET_WRITE: u8 = 2u8
+const MAX_POLL_FDS: u64 = 1024
+// One listen backlog, so every client waiting there is accepted in a single step.
+const MAX_ACCEPTS: u64 = 64
+// The listener, every connection and every draining socket always fit in one poll.
+const MAX_CONNS: u64 = MAX_POLL_FDS - 1 - MAX_DRAINING
+// Sessions stop well short of MAX_CONNS, leaving room for HTTP requests and new clients.
+const MAX_SESSIONS: u64 = 768
+// Each session also opens several ICE sockets. Common soft limits of 256 or 1024 would run
+// out first, and then no new client could be accepted.
+const MAX_OPEN_FILES: u32 = 10_240u32
+
+// One job served in process, by either role.
+pub struct NativeDemoJob {
+    pub role: NativeRole = .Demo,
+    pub job: DispatchJob,
+    pub display_name: str,
+    pub participant_sid: str,
+    pub claimed_at_ms: u64,
+}
+
+pub struct BloodKitDaemon {
+    pub host: BloodKitHost,
+    pub listen_fd: i32,
+    pub bound_port: u16,
+    pub completed_http: u64,
+    priv next_sid_num: u64,
+    priv next_track_num: u64,
+    priv next_ssrc_num: u32,
+    priv conns: Vec<ClientConn>,
+    priv draining: Vec<DrainingSocket>,
+    // The held jobs of both roles, at most one per room.
+    pub native_demo_jobs: Vec<NativeDemoJob>,
+    pub native_inboxes: Vec<NativeInbox>,
+}
+
+pub fn BloodKitDaemon.new(host: BloodKitHost, listen_fd: i32, bound_port: u16) -> BloodKitDaemon needs { NativeNet } {
+    let _ = NativeNet.raise_fd_limit(MAX_OPEN_FILES)
+    let _ = NativeNet.set_nonblock(listen_fd)
+    BloodKitDaemon {
+        host: host.clone(),
+        listen_fd: listen_fd,
+        bound_port: bound_port,
+        completed_http: 0u64,
+        next_sid_num: 1u64,
+        next_track_num: 1u64,
+        next_ssrc_num: 0x31000001u32,
+        conns: [],
+        draining: [],
+        native_demo_jobs: [],
+        native_inboxes: [],
+    }
+}
+
+pub fn BloodKitDaemon.native_demo_job_for_room(d: BloodKitDaemon, tenant_id: str, room_name: str) -> Option<NativeDemoJob> {
+    for active in d.native_demo_jobs {
+        if active.job.tenant_id == tenant_id && active.job.room_name == room_name {
+            return .Some(active.clone())
+        }
+    }
+    .None
+}
+
+pub fn BloodKitDaemon.claim_native_demo_job(mut d: BloodKitDaemon, now_ms: u64) -> Option<NativeDemoJob> {
+    let .Some(target) = d.host.native_demo else { return .None }
+    claim_native_job(mut d, .Demo, target.clone(), now_ms)
+}
+
+pub fn BloodKitDaemon.claim_native_aux_job(mut d: BloodKitDaemon, now_ms: u64) -> Option<NativeDemoJob> {
+    let .Some(target) = d.host.native_aux else { return .None }
+    claim_native_job(mut d, .Aux, target.clone(), now_ms)
+}
+
+priv fn claim_native_job(mut d: BloodKitDaemon, role: NativeRole, target: NativeDemoTarget, now_ms: u64) -> Option<NativeDemoJob> {
+    let cfg = DemoWorkerConfig {
+        tenant_id: target.tenant_id.clone(),
+        agent_name: target.agent_name.clone(),
+        display_name: role.display_name(),
+        engine: "v1",
+    }
+    let skipped: Vec<str> = []
+    while true {
+        let .Some(job) = d.host.dispatches.claim_pending_job_except(target.tenant_id, target.agent_name, skipped) else {
+            return .None
+        }
+        if d.host.rooms.get_room(job.tenant_id, job.room_name).is_none()
+            || d.native_demo_job_for_room(job.tenant_id, job.room_name).is_some() {
+            let _ = d.host.dispatches.release_offer(job.tenant_id, job.dispatch_id)
+            skipped.push(job.dispatch_id.clone())
+            continue
+        }
+        match evaluate_demo_job(cfg, job) {
+            .Reject { reason: _ } => {
+                let _ = d.host.dispatches.reject_job(job.tenant_id, job.dispatch_id)
+            },
+            .Accept { display_name, agent_identity: _ } => {
+                if !d.host.dispatches.accept_job(job.tenant_id, job.dispatch_id) {
+                    let _ = d.host.dispatches.release_offer(job.tenant_id, job.dispatch_id)
+                    return .None
+                }
+                let psid = "PA_${d.next_sid_num}"
+                d.next_sid_num += 1
+                let accepted = job.clone()
+                accepted.offered_at_ms = now_ms
+                accepted.state = .Accepted
+                let active = NativeDemoJob {
+                    role: role,
+                    job: accepted,
+                    display_name: display_name,
+                    participant_sid: psid,
+                    claimed_at_ms: now_ms,
+                }
+                d.native_demo_jobs.push(active.clone())
+                return .Some(active)
+            },
+        }
+    }
+    .None
+}
+
+pub fn BloodKitDaemon.release_native_demo_job(mut d: BloodKitDaemon, dispatch_id: str) -> bool {
+    let released: Option<NativeDemoJob> = .None
+    let kept: Vec<NativeDemoJob> = []
+    for active in d.native_demo_jobs {
+        if active.job.dispatch_id == dispatch_id && released.is_none() {
+            released = .Some(active.clone())
+        } else {
+            kept.push(active.clone())
+        }
+    }
+    let .Some(job) = released else { return false }
+    d.native_demo_jobs = kept
+    d.native_inboxes.retain { b => b.dispatch_id != dispatch_id }
+    let _ = d.host.dispatches.complete_job(job.job.tenant_id, job.job.dispatch_id)
+    true
+}
+
+priv fn dispatch_exists(dispatches: DispatchRegistry, tenant_id: str, room_name: str, dispatch_id: str) -> bool {
+    for job in dispatches.list_dispatches(tenant_id, room_name) {
+        if job.dispatch_id == dispatch_id { return true }
+    }
+    false
+}
+
+priv fn pump_native_demo_jobs(mut d: BloodKitDaemon, now_ms: u64) needs { NativeNet } {
+    let stale: Vec<str> = []
+    for active in d.native_demo_jobs {
+        if d.host.rooms.get_room(active.job.tenant_id, active.job.room_name).is_none()
+            || !dispatch_exists(d.host.dispatches, active.job.tenant_id, active.job.room_name, active.job.dispatch_id) {
+            stale.push(active.job.dispatch_id.clone())
+        }
+    }
+    for id in stale {
+        let _ = d.end_native_participant(id, now_ms)
+    }
+    // Demo first, so the order is fixed when both roles wait for one room.
+    while d.claim_native_demo_job(now_ms).is_some() {}
+    while d.claim_native_aux_job(now_ms).is_some() {}
+}
+
+// Write the oldest queued bytes without waiting. False means the socket has failed.
+priv fn flush_tx(fd: i32, mut tx: std.bytes.Bytes) -> bool needs { NativeNet } {
+    if tx.is_empty() { return true }
+    let n = NativeNet.try_write(fd, tx.view_of())
+    if n > 0 { tx.consume(n.to_u64()) }
+    n != -2
+}
+
+priv fn fail_tx(mut c: ClientConn) {
+    c.tx = std.bytes.Bytes.new()
+    c.tx_failed = true
+    c.closed = true
+}
+
+// Send or queue, never wait: the daemon serves every tenant from one thread.
+priv fn send_bytes(mut c: ClientConn, data: [u8]) -> bool needs { NativeNet } {
+    if c.tx_failed { return false }
+    let sent = 0u64
+    if c.tx.is_empty() {
+        let n = NativeNet.try_write(c.fd, data)
+        if n == -2 { fail_tx(mut c); return false }
+        if n > 0 { sent = n.to_u64() }
+    }
+    if c.tx.len() + (data.len() - sent) > MAX_TX_BACKLOG { fail_tx(mut c); return false }
+    c.tx.push_bytes(data[sent..])
+    true
+}
+
+priv fn send_frame(mut c: ClientConn, opcode: WsOpcode, payload: [u8]) -> bool needs { NativeNet } {
+    let frame = encode_ws_frame(opcode, payload, false, [0u8, 0u8, 0u8, 0u8])
+    send_bytes(mut c, frame.view_of())
+}
+
+priv fn send_text(mut c: ClientConn, text: str) -> bool needs { NativeNet } {
+    send_frame(mut c, .Text, std.bytes.of_str(text).view_of())
+}
+
+priv fn send_signal_response(mut c: ClientConn, resp: LkSignalResponse) -> bool needs { NativeNet } {
+    let wire = encode_signal_response(resp)
+    send_frame(mut c, .Binary, wire.view_of())
+}
+
+priv fn send_server_message(mut c: ClientConn, msg: LkServerMessage) -> bool needs { NativeNet } {
+    let wire = encode_server_message(msg)
+    send_frame(mut c, .Binary, wire.view_of())
+}
+
+priv fn strip_candidate_prefix(cand: str) -> str {
+    let t = cand.trim()
+    if t.starts_with("a=") {
+        return t[2..].clone()
+    }
+    t
+}
+
+priv fn make_trickle_json(cand_sdp: str) -> str {
+    let c = strip_candidate_prefix(cand_sdp)
+    "{\"candidate\":${std.json.encode(c)},\"sdpMid\":\"0\",\"sdpMLineIndex\":0}"
+}
+
+priv fn track_source_value(name: str) -> u8 {
+    if name == "camera" { return 1u8 }
+    if name == "microphone" { return 2u8 }
+    if name == "screen_share" { return 3u8 }
+    if name == "screen_share_audio" { return 4u8 }
+    0u8
+}
+
+priv fn build_lk_participant_info(c: ClientConn, state: u32) -> LkParticipantInfo {
+    let tracks: Vec<LkTrackInfo> = []
+    for t in c.published_tracks {
+        tracks.push(LkTrackInfo {
+            sid: t.sid.clone(),
+            track_type: 0u32,
+            name: t.name.clone(),
+            muted: false,
+            source: t.source,
+            mime_type: t.mime_type.clone(),
+            mid: "",
+            disable_red: t.disable_red,
+            stereo: false,
+            stream: "",
+        })
+    }
+    let is_agent_peer = match c.claims {
+        .Some(cl) => cl.grant.agent,
+        .None => false,
+    }
+    let perm: Option<LkParticipantPermission> = match c.claims {
+        .Some(cl) => .Some(LkParticipantPermission {
+            can_subscribe: cl.grant.can_subscribe,
+            can_publish: cl.grant.can_publish,
+            can_publish_data: cl.grant.can_publish_data,
+            can_publish_sources: [track_source_value(name) for name in cl.grant.can_publish_sources],
+            can_update_metadata: cl.grant.can_update_own_metadata,
+            agent: cl.grant.agent,
+        }),
+        .None => .None,
+    }
+    let name_s = match c.claims {
+        .Some(cl) => if !cl.name.is_empty() { cl.name.clone() } else { c.identity.clone() },
+        .None => c.identity.clone(),
+    }
+    let attrs: Vec<(str, str)> = match c.claims {
+        .Some(cl) => token_attributes(cl),
+        .None => [],
+    }
+    let metadata = ""
+    // An accepted UpdateMetadata replaces what the token announced.
+    if c.profile is .Some(profile) {
+        if !profile.name.is_empty() { name_s = profile.name.clone() }
+        metadata = profile.metadata.clone()
+        attrs = profile.attributes.clone()
+    }
+    LkParticipantInfo {
+        sid: c.participant_sid.clone(),
+        identity: c.identity.clone(),
+        state: state,
+        tracks: tracks,
+        metadata: metadata,
+        joined_at: 0i64,
+        name: name_s,
+        version: c.version,
+        permission: perm,
+        is_publisher: !c.published_tracks.is_empty(),
+        kind: if is_agent_peer { 4u32 } else { 0u32 },
+        attributes: attrs,
+    }
+}
+
+priv fn collect_other_participants(conns: Vec<ClientConn>, self_idx: u64, tenant_id: str, room_name: str) -> Vec<LkParticipantInfo> {
+    let others: Vec<LkParticipantInfo> = []
+    let i = 0u64
+    while i < conns.len() {
+        if i != self_idx && !conns[i].closed && conns[i].phase == .RtcWs && conns[i].proto_mode {
+            if conns[i].tenant_id == tenant_id && conns[i].room_name == room_name {
+                others.push(build_lk_participant_info(conns[i], 2u32))
+            }
+        }
+        i += 1
+    }
+    others
+}
+
+priv fn build_sub_offer_for_conn(mut c: ClientConn, node_ip: str) -> Option<str> needs { NativeWebRtc } {
+    let .Some(sub_sess) = c.sub_rtc else { return .None }
+    let .Some(fp) = sub_sess.local_fingerprint() else { return .None }
+    let .Some(ice_desc) = sub_sess.ice_local_sdp() else { return .None }
+    let extra: Vec<str> = []
+    while true {
+        match sub_sess.ice_pop_local_candidate() {
+            .Some(cand) => { extra.push(cand) },
+            .None => { break },
+        }
+    }
+    let offer_tracks: Vec<SubAudioOfferTrack> = []
+    for st in c.sub_tracks {
+        offer_tracks.push(SubAudioOfferTrack {
+            mid: st.mid.clone(),
+            stream_id: st.publisher_sid.clone(),
+            track_sid: st.track_sid.clone(),
+            ssrc: st.out_ssrc,
+            send_red: st.send_red,
+            playout_ext_id: c.sub_playout_ext_id,
+        })
+    }
+    c.sub_sdp_ver += 1
+    .Some(build_subscriber_sdp_offer(
+        ice_desc,
+        fp,
+        extra,
+        node_ip,
+        c.sub_tcp_port,
+        offer_tracks,
+        c.sub_sdp_ver,
+    ))
+}
+
+priv fn may_publish(c: ClientConn) -> bool {
+    match c.claims {
+        .Some(cl) => c.joined_room && cl.grant.can_publish,
+        .None => false,
+    }
+}
+
+// An unrecognised name grants nothing, and an undeclared source needs an unlimited grant.
+priv fn may_publish_source(c: ClientConn, source: u32) -> bool {
+    if !may_publish(c) { return false }
+    let .Some(cl) = c.claims else { return false }
+    if cl.grant.can_publish_sources.is_empty() { return true }
+    for name in cl.grant.can_publish_sources {
+        let allowed = track_source_value(name)
+        if allowed != 0u8 && allowed.to_u32() == source { return true }
+    }
+    false
+}
+
+// Audio must belong to a track whose source was approved. JSON sessions announce no
+// tracks, so their offer is checked instead.
+priv fn may_send_rtp(c: ClientConn) -> bool {
+    may_publish(c) && (!c.proto_mode || !c.published_tracks.is_empty())
+}
+
+priv fn may_subscribe(c: ClientConn) -> bool {
+    match c.claims {
+        .Some(cl) => c.joined_room && cl.grant.can_subscribe,
+        .None => false,
+    }
+}
+
+// Transcription packets (DataPacket field 7) are accepted from agents only, as in LiveKit.
+priv fn may_send_data(c: ClientConn, oneof_field: u32) -> bool {
+    match c.claims {
+        .Some(cl) => c.joined_room && cl.grant.can_publish_data && (oneof_field != 7 || cl.grant.agent),
+        .None => false,
+    }
+}
+
+// A packet with no destination goes to the whole room.
+priv fn is_addressed(c: ClientConn, identities: Vec<str>, sids: Vec<str>) -> bool {
+    names_participant(c.identity, c.participant_sid, identities, sids)
+}
+
+priv fn names_participant(identity: str, participant_sid: str, identities: Vec<str>, sids: Vec<str>) -> bool {
+    (identities.is_empty() && sids.is_empty()) || identities.contains(identity) || sids.contains(participant_sid)
+}
+
+// Tell a room's remaining peers that a session left, and retire their tracks from it. A
+// replacement that is still joining is skipped: SDKs reject any signal that precedes their join.
+priv fn announce_departure(mut d: BloodKitDaemon, tenant_id: str, room_name: str, info: LkParticipantInfo) needs { NativeNet } {
+    let dep_sid = info.sid.clone()
+    let j = 0u64
+    while j < d.conns.len() {
+        if d.conns[j].joined_room && !d.conns[j].closed && d.conns[j].phase == .RtcWs && d.conns[j].proto_mode {
+            if d.conns[j].tenant_id == tenant_id && d.conns[j].room_name == room_name {
+                let k = 0u64
+                while k < d.conns[j].sub_tracks.len() {
+                    if d.conns[j].sub_tracks[k].active && d.conns[j].sub_tracks[k].publisher_sid == dep_sid {
+                        d.conns[j].sub_tracks[k].active = false
+                        d.conns[j].sub_tracks[k].retransmit = new_retransmit_buffer(0u32)
+                    }
+                    k += 1
+                }
+                let _ = send_signal_response(mut d.conns[j], .Update(LkParticipantUpdate {
+                    participants: [info.clone()],
+                }))
+            }
+        }
+        j += 1
+    }
+}
+
+// End a session now. Membership goes first, so a replacement can join under the same
+// identity without this connection's later cleanup removing it. Peers hear of the
+// departure before any replacement is announced. The reason is a LiveKit DisconnectReason.
+priv fn evict_conn(mut d: BloodKitDaemon, idx: u64, reason: u32, now_ms: u64) needs { NativeNet } {
+    let tenant_id = d.conns[idx].tenant_id.clone()
+    let room_name = d.conns[idx].room_name.clone()
+    let was_member = d.conns[idx].joined_room
+    if was_member {
+        let identity = d.conns[idx].identity.clone()
+        d.host.forwarder.remove_participant(tenant_id, room_name, identity)
+        let _ = d.host.rooms.leave_participant(tenant_id, room_name, identity, now_ms)
+        if d.host.participants_active > 0 { d.host.participants_active -= 1 }
+        d.conns[idx].joined_room = false
+    }
+    // A worker's registration outlives its membership of any one room.
+    if d.conns[idx].phase != .RtcWs { return }
+    if !d.conns[idx].closed {
+        if d.conns[idx].proto_mode {
+            let _ = send_signal_response(mut d.conns[idx], .Leave(LkLeaveRequest { can_reconnect: false, reason: reason }))
+        }
+        let _ = send_frame(mut d.conns[idx], .Close, b"")
+        d.conns[idx].closed = true
+    }
+    if !was_member || !d.conns[idx].proto_mode { return }
+    announce_departure(mut d, tenant_id, room_name, build_lk_participant_info(d.conns[idx], 3u32))
+}
+
+// Disconnect sessions whose room or membership an API request has just removed.
+priv fn evict_removed_members(mut d: BloodKitDaemon, now_ms: u64) needs { NativeNet } {
+    let i = 0u64
+    while i < d.conns.len() {
+        if d.conns[i].joined_room && !d.conns[i].closed {
+            let reason = match d.host.rooms.get_room(d.conns[i].tenant_id, d.conns[i].room_name) {
+                .None => 5u32, // ROOM_DELETED
+                .Some(room) => if room.participants.contains(d.conns[i].identity) { 0u32 } else { 4u32 }, // PARTICIPANT_REMOVED
+            }
+            if reason != 0 { evict_conn(mut d, i, reason, now_ms) }
+        }
+        i += 1
+    }
+}
+
+// Close this session and make the client join again from scratch. Two cases need it. A resume
+// has nothing to resume, because a session ends with its signaling socket: answering with a
+// join would leave the SDK reporting success on dead peer connections. A client that has
+// missed a reliable message must not carry on as if it had not. Only this socket closes: the
+// full join, which presents its token again, is what may replace an older session.
+priv fn require_rejoin(mut d: BloodKitDaemon, idx: u64) needs { NativeNet } {
+    let _ = send_signal_response(mut d.conns[idx], .Leave(LkLeaveRequest {
+        can_reconnect: true,
+        reason: 6u32, // STATE_MISMATCH
+        action: 2u32, // RECONNECT
+    }))
+    let _ = send_frame(mut d.conns[idx], .Close, b"")
+    d.conns[idx].closed = true
+}
+
+priv fn init_rtc_proto_session(mut d: BloodKitDaemon, idx: u64, now_ms: u64) needs { NativeWebRtc, NativeNet } {
+    let tenant_id = d.conns[idx].tenant_id.clone()
+    let room_name = d.conns[idx].room_name.clone()
+
+    // Ensure room exists for direct SDK joins (standard LiveKit auto-create semantics).
+    if d.host.rooms.get_room(tenant_id, room_name).is_none() {
+        if d.host.rooms.create_room(tenant_id, room_name, default_room_limits(), now_ms) {
+            d.host.rooms_active += 1
+        }
+    }
+    // A closed socket still owns its membership until end-of-tick cleanup.
+    let k = 0u64
+    while k < d.conns.len() {
+        if k != idx && d.conns[k].joined_room && d.conns[k].phase == .RtcWs
+            && d.conns[k].tenant_id == tenant_id && d.conns[k].room_name == room_name
+            && d.conns[k].identity == d.conns[idx].identity {
+            evict_conn(mut d, k, 2u32, now_ms) // DUPLICATE_IDENTITY
+        }
+        k += 1
+    }
+    let joined = match d.conns[idx].claims {
+        .Some(cl) => {
+            let role: ParticipantRole = if cl.grant.agent { .Agent } else { .Visitor }
+            d.host.rooms.join_participant(cl, room_name, role, .Red, now_ms)
+        },
+        .None => false,
+    }
+    if !joined {
+        evict_conn(mut d, idx, 7u32, now_ms) // JOIN_FAILURE
+        return
+    }
+    d.conns[idx].joined_room = true
+    d.host.participants_active += 1
+    let subscribes = may_subscribe(d.conns[idx])
+
+    // Create Publisher PC (DTLS server, ICE UDP + passive ICE-TCP + libusrsctp)
+    if webrtc_create_ice(false, d.host.node_ip, "", 0u16) is .Some(ps) {
+        let _ = ps.enable_sctp(5000u16, 5000u16)
+        let tcp_p = ps.enable_ice_tcp(d.host.node_ip, 0u16)
+        d.conns[idx].pub_rtc = .Some(ps)
+        d.conns[idx].pub_tcp_port = tcp_p
+        d.host.webrtc_sessions_active += 1
+    }
+    // Create Subscriber PC (DTLS server, ICE UDP + passive ICE-TCP + libusrsctp + _reliable/_lossy DCs)
+    if webrtc_create_ice(false, d.host.node_ip, "", 0u16) is .Some(ss) {
+        let _ = ss.enable_sctp(5000u16, 5000u16)
+        let _ = ss.open_datachannel("_reliable", true)
+        let _ = ss.open_datachannel("_lossy", false)
+        let tcp_s = ss.enable_ice_tcp(d.host.node_ip, 0u16)
+        let _ = ss.ice_gather()
+        d.conns[idx].sub_rtc = .Some(ss)
+        d.conns[idx].sub_tcp_port = tcp_s
+        d.host.webrtc_sessions_active += 1
+    }
+
+    // Never acknowledge a join with a missing publisher or subscriber. Normal
+    // eviction releases the membership and cleanup closes either allocated PC.
+    if d.conns[idx].pub_rtc.is_none() || d.conns[idx].sub_rtc.is_none() {
+        evict_conn(mut d, idx, 7u32, now_ms)
+        return
+    }
+
+    // Subscribe to any already-published audio tracks from other peers in this room.
+    let i = 0u64
+    while i < d.conns.len() {
+        if subscribes && i != idx && !d.conns[i].closed && d.conns[i].phase == .RtcWs && d.conns[i].proto_mode {
+            if d.conns[i].tenant_id == tenant_id && d.conns[i].room_name == room_name {
+                for pt in d.conns[i].published_tracks {
+                    let mid = "${d.conns[idx].sub_tracks.len() + 1}"
+                    d.conns[idx].sub_tracks.push(SubTrackBinding {
+                        publisher_sid: d.conns[i].participant_sid.clone(),
+                        publisher_identity: d.conns[i].identity.clone(),
+                        track_sid: pt.sid.clone(),
+                        mid: mid,
+                        out_ssrc: pt.out_ssrc,
+                        send_red: true,
+                        active: true,
+                        retransmit: new_retransmit_buffer(pt.out_ssrc),
+                    })
+                }
+            }
+        }
+        i += 1
+    }
+
+    // Register subscriber in ForwarderRegistry (default Opus; updated if subscriber answers RED).
+    if subscribes {
+        d.host.forwarder.subscribe(tenant_id, room_name, SubscriberTrack {
+            subscriber_id: d.conns[idx].identity.clone(),
+            codec: .Opus,
+            playout_ext_id: 0u8,
+            out_seq: 0u16,
+        })
+    }
+
+    // 1. Immediately send binary SignalResponse.join
+    let others = collect_other_participants(d.conns, idx, tenant_id, room_name)
+    let self_info = build_lk_participant_info(d.conns[idx], 2u32)
+    let lk_room = LkRoom {
+        sid: "RM_${room_name}",
+        name: room_name.clone(),
+        empty_timeout: 60u32,
+        max_participants: 2u32,
+        creation_time: (now_ms / 1000).to_i64(),
+        enabled_codecs: default_lk_codecs(),
+        num_participants: (others.len() + 1).to_u32(),
+        departure_timeout: 20u32,
+    }
+    let join_resp = LkJoinResponse {
+        room: lk_room,
+        participant: self_info.clone(),
+        other_participants: others,
+        server_version: "1.8.0",
+        ice_servers: [],
+        // SDKs must wait for the publisher data channel before replying to the
+        // first reliable message. The subscriber offer follows this join.
+        subscriber_primary: true,
+        ping_timeout: 20i32,
+        ping_interval: 10i32,
+        server_info: .Some(default_lk_server_info()),
+        enabled_publish_codecs: default_lk_codecs(),
+        fast_publish: may_publish(d.conns[idx]),
+    }
+    if !send_signal_response(mut d.conns[idx], .Join(join_resp)) {
+        d.conns[idx].closed = true
+        return
+    }
+
+    // 2. Immediately send Subscriber PC Offer so both PCs connect cleanly during Room.connect()
+    if build_sub_offer_for_conn(mut d.conns[idx], d.host.node_ip) is .Some(sub_sdp) {
+        let m2t: Vec<(str, str)> = []
+        for st in d.conns[idx].sub_tracks {
+            m2t.push((st.mid.clone(), st.track_sid.clone()))
+        }
+        let _ = send_signal_response(mut d.conns[idx], .Offer(LkSessionDescription {
+            sdp_type: "offer",
+            sdp: sub_sdp,
+            id: d.conns[idx].sub_sdp_ver.to_u32(),
+            mid_to_track_id: m2t,
+        }))
+    }
+
+    // 3. Broadcast ParticipantUpdate to all other proto peers in the room
+    let j = 0u64
+    while j < d.conns.len() {
+        if j != idx && !d.conns[j].closed && d.conns[j].phase == .RtcWs && d.conns[j].proto_mode {
+            if d.conns[j].tenant_id == tenant_id && d.conns[j].room_name == room_name {
+                let _ = send_signal_response(mut d.conns[j], .Update(LkParticipantUpdate {
+                    participants: [self_info.clone()],
+                }))
+            }
+        }
+        j += 1
+    }
+}
+
+// Apply a participant's own name, metadata and attributes. The room, including the
+// sender, sees an accepted change; only the sender hears about a refusal.
+priv fn update_participant_profile(mut d: BloodKitDaemon, idx: u64, um: LkUpdateMetadata) needs { NativeNet } {
+    // A refused or replaced session may share a member's identity, so it must not speak for it.
+    let outcome: ProfileUpdate = match d.conns[idx].claims {
+        .Some(cl) => if d.conns[idx].joined_room {
+            d.host.rooms.update_participant_profile(cl, d.conns[idx].room_name, um.name, um.metadata, um.attributes)
+        } else { .NotAllowed },
+        .None => .NotAllowed,
+    }
+    let (reason, message) = match outcome {
+        .Applied(profile) => {
+            d.conns[idx].profile = .Some(profile)
+            d.conns[idx].version += 1
+            let info = build_lk_participant_info(d.conns[idx], 2u32)
+            let j = 0u64
+            while j < d.conns.len() {
+                if !d.conns[j].closed && d.conns[j].phase == .RtcWs && d.conns[j].proto_mode
+                    && d.conns[j].tenant_id == d.conns[idx].tenant_id && d.conns[j].room_name == d.conns[idx].room_name {
+                    let _ = send_signal_response(mut d.conns[j], .Update(LkParticipantUpdate { participants: [info.clone()] }))
+                }
+                j += 1
+            }
+            (LK_REQUEST_OK, "")
+        },
+        .NotAllowed => (LK_REQUEST_NOT_ALLOWED, "does not have permission to update own metadata"),
+        .LimitExceeded => (LK_REQUEST_LIMIT_EXCEEDED, "name, metadata or attributes exceed the size limit"),
+    }
+    if um.request_id != 0 {
+        let _ = send_signal_response(mut d.conns[idx], .RequestResponse(LkRequestResponse {
+            request_id: um.request_id, reason, message,
+        }))
+    }
+}
+
+priv fn handle_rtc_proto_request(mut d: BloodKitDaemon, idx: u64, payload: [u8], now_ms: u64) needs { NativeWebRtc, NativeNet } {
+    let .Some(req) = decode_signal_request(payload) else { return }
+    match req {
+        .Offer(sd) => {
+            let .Some(offer) = parse_sdp_audio_offer(sd.sdp) else { return }
+            let .Some(ps) = d.conns[idx].pub_rtc else { return }
+            if d.conns[idx].pub_remote_ufrag != offer.ice_ufrag {
+                d.conns[idx].pub_remote_ufrag = offer.ice_ufrag.clone()
+                let _ = ps.set_remote_fingerprint(offer.fingerprint_sha256)
+                if extract_ice_remote_sdp(sd.sdp) is .Some(rsdp) {
+                    let _ = ps.ice_set_remote_sdp(rsdp)
+                }
+                let _ = ps.ice_gather()
+            }
+            for cand in offer.candidates {
+                let _ = ps.ice_add_remote_candidate(cand)
+            }
+            if offer.playout_delay_ext_id > 0 {
+                d.conns[idx].pub_playout_ext_id = offer.playout_delay_ext_id
+            }
+            if offer.opus_pt > 0 { d.conns[idx].pub_opus_pt = offer.opus_pt }
+            if offer.supports_red && offer.red_pt > 0 { d.conns[idx].pub_red_pt = offer.red_pt }
+
+            let .Some(fp) = ps.local_fingerprint() else { return }
+            let .Some(ice_desc) = ps.ice_local_sdp() else { return }
+            let extra: Vec<str> = []
+            while true {
+                match ps.ice_pop_local_candidate() {
+                    .Some(cand) => { extra.push(cand) },
+                    .None => { break },
+                }
+            }
+            d.conns[idx].pub_sdp_ver += 1
+            let answer_sdp = build_sdp_answer_for_offer(
+                offer,
+                ice_desc,
+                fp,
+                extra,
+                d.host.node_ip,
+                d.conns[idx].pub_tcp_port,
+                d.conns[idx].pub_sdp_ver,
+            )
+            let _ = send_signal_response(mut d.conns[idx], .Answer(LkSessionDescription {
+                sdp_type: "answer",
+                sdp: answer_sdp,
+                id: sd.id,
+            }))
+        },
+        .Answer(sd) => {
+            let .Some(parsed) = parse_sdp_audio_offer(sd.sdp) else { return }
+            let .Some(ss) = d.conns[idx].sub_rtc else { return }
+            if d.conns[idx].sub_remote_ufrag != parsed.ice_ufrag {
+                d.conns[idx].sub_remote_ufrag = parsed.ice_ufrag.clone()
+                if parsed.setup_role == "passive" {
+                    let _ = ss.set_dtls_role(true)
+                }
+                let _ = ss.set_remote_fingerprint(parsed.fingerprint_sha256)
+                if extract_ice_remote_sdp(sd.sdp) is .Some(rsdp) {
+                    let _ = ss.ice_set_remote_sdp(rsdp)
+                }
+            }
+            for cand in parsed.candidates {
+                let _ = ss.ice_add_remote_candidate(cand)
+            }
+            let negotiated_codec: AudioCodec = if parsed.supports_red { .Red } else { .Opus }
+            d.conns[idx].sub_codec = negotiated_codec
+            d.conns[idx].sub_playout_ext_id = parsed.playout_delay_ext_id
+            if !may_subscribe(d.conns[idx]) { return }
+            mark_negotiated_tracks(mut d.conns[idx], parsed)
+            d.host.forwarder.subscribe(
+                d.conns[idx].tenant_id,
+                d.conns[idx].room_name,
+                SubscriberTrack {
+                    subscriber_id: d.conns[idx].identity.clone(),
+                    codec: negotiated_codec,
+                    playout_ext_id: parsed.playout_delay_ext_id,
+                    out_seq: 0u16,
+                },
+            )
+        },
+        .Trickle(tr) => {
+            let sess_opt = if tr.target == 0 { d.conns[idx].pub_rtc } else { d.conns[idx].sub_rtc }
+            let .Some(sess) = sess_opt else { return }
+            if tr.final_cand || tr.candidate_init.is_empty() {
+                let _ = sess.ice_remote_gathering_done()
+                return
+            }
+            let cand_str = match try { std.json.decode<IceCandidateInitJson>(tr.candidate_init)? } {
+                .Ok(ci) => ci.candidate,
+                .Err(_) => tr.candidate_init.clone(),
+            }
+            let trimmed = cand_str.trim()
+            if trimmed.is_empty() {
+                let _ = sess.ice_remote_gathering_done()
+                return
+            }
+            let line = if trimmed.starts_with("a=") { trimmed } else { "a=${trimmed}" }
+            let _ = sess.ice_add_remote_candidate(line)
+        },
+        .AddTrack(at) => {
+            if !may_publish_source(d.conns[idx], at.source) { return }
+            let tsid = "TR_${d.next_track_num}"
+            d.next_track_num += 1
+            let ssrc = d.next_ssrc_num
+            d.next_ssrc_num += 1
+            let is_red_pub = at.cid.contains("red") || at.name.contains("red")
+            let mime = if is_red_pub { "audio/red" } else { "audio/opus" }
+            let pt_state = PublishedTrackState {
+                sid: tsid.clone(),
+                cid: at.cid.clone(),
+                name: at.name.clone(),
+                source: at.source,
+                mime_type: mime.clone(),
+                disable_red: at.disable_red,
+                out_ssrc: ssrc,
+            }
+            d.conns[idx].published_tracks.push(pt_state)
+            d.conns[idx].version += 1
+
+            let track_info = LkTrackInfo {
+                sid: tsid.clone(),
+                track_type: at.track_type,
+                name: at.name.clone(),
+                muted: at.muted,
+                source: at.source,
+                mime_type: mime,
+                mid: "",
+                disable_red: at.disable_red,
+                stereo: at.stereo,
+                stream: at.stream.clone(),
+            }
+            // 1. Ack publisher
+            let _ = send_signal_response(mut d.conns[idx], .TrackPublished(LkTrackPublishedResponse {
+                cid: at.cid,
+                track: .Some(track_info),
+            }))
+
+            // 2. Notify & re-offer every other peer in the same tenant + room
+            let pub_info = build_lk_participant_info(d.conns[idx], 2u32)
+            let pub_sid = d.conns[idx].participant_sid.clone()
+            let pub_id = d.conns[idx].identity.clone()
+            let tenant_id = d.conns[idx].tenant_id.clone()
+            let room_name = d.conns[idx].room_name.clone()
+
+            let j = 0u64
+            while j < d.conns.len() {
+                if j != idx && !d.conns[j].closed && d.conns[j].phase == .RtcWs && d.conns[j].proto_mode {
+                    if d.conns[j].tenant_id == tenant_id && d.conns[j].room_name == room_name {
+                        let _ = send_signal_response(mut d.conns[j], .Update(LkParticipantUpdate {
+                            participants: [pub_info.clone()],
+                        }))
+                        if !may_subscribe(d.conns[j]) {
+                            j += 1
+                            continue
+                        }
+                        let mid = "${d.conns[j].sub_tracks.len() + 1}"
+                        d.conns[j].sub_tracks.push(SubTrackBinding {
+                            publisher_sid: pub_sid.clone(),
+                            publisher_identity: pub_id.clone(),
+                            track_sid: tsid.clone(),
+                            mid: mid,
+                            out_ssrc: ssrc,
+                            send_red: true,
+                            active: true,
+                            retransmit: new_retransmit_buffer(ssrc),
+                        })
+                        if build_sub_offer_for_conn(mut d.conns[j], d.host.node_ip) is .Some(new_sdp) {
+                            let m2t: Vec<(str, str)> = []
+                            for st in d.conns[j].sub_tracks {
+                                if st.active {
+                                    m2t.push((st.mid.clone(), st.track_sid.clone()))
+                                }
+                            }
+                            let _ = send_signal_response(mut d.conns[j], .Offer(LkSessionDescription {
+                                sdp_type: "offer",
+                                sdp: new_sdp,
+                                id: d.conns[j].sub_sdp_ver.to_u32(),
+                                mid_to_track_id: m2t,
+                            }))
+                        }
+                    }
+                }
+                j += 1
+            }
+        },
+        .Ping(ts) => {
+            let _ = send_signal_response(mut d.conns[idx], .Pong(ts))
+        },
+        .PingReq(p) => {
+            let _ = send_signal_response(mut d.conns[idx], .PongResp(LkPong {
+                last_ping_timestamp: p.timestamp,
+                timestamp: now_ms.to_i64(),
+            }))
+        },
+        .UpdateMetadata(um) => {
+            update_participant_profile(mut d, idx, um)
+        },
+        .Leave(_) => {
+            d.conns[idx].closed = true
+        },
+        .Unknown => {},
+    }
+}
+
+priv fn handle_agent_proto_message(mut d: BloodKitDaemon, idx: u64, payload: [u8], now_ms: u64) needs { NativeCrypto, NativeNet } {
+    let .Some(msg) = decode_worker_message(payload) else { return }
+    match msg {
+        .Register(reg) => {
+            let wid = "AW_${d.next_sid_num}"
+            d.next_sid_num += 1
+            d.conns[idx].agent_worker_id = wid.clone()
+            d.conns[idx].agent_name = reg.agent_name
+            d.conns[idx].agent_registered = true
+            d.conns[idx].agent_full = false
+            let _ = send_server_message(mut d.conns[idx], .Register(LkRegisterWorkerResp {
+                worker_id: wid,
+                server_info: .Some(default_lk_server_info()),
+            }))
+        },
+        .Availability(avail) => {
+            let matched: Option<DispatchJob> = .None
+            let remaining: Vec<DispatchJob> = []
+            for offer in d.conns[idx].pending_offers {
+                if offer.dispatch_id == avail.job_id && matched.is_none() {
+                    matched = .Some(offer.clone())
+                } else {
+                    remaining.push(offer.clone())
+                }
+            }
+            d.conns[idx].pending_offers = remaining
+            let .Some(job) = matched else {
+                // A late yes cannot claim the job, but it makes this worker eligible for a new offer.
+                if avail.available {
+                    d.conns[idx].missed_offers = [id.clone() for id in d.conns[idx].missed_offers if id != avail.job_id]
+                }
+                return
+            }
+            // A worker that registered again under another name no longer speaks for this agent.
+            if job.tenant_id != d.conns[idx].tenant_id || job.agent_name != d.conns[idx].agent_name {
+                let _ = d.host.dispatches.release_offer(job.tenant_id, job.dispatch_id)
+                return
+            }
+            if !avail.available {
+                release_to_standby(mut d, idx, job)
+                return
+            }
+            if !d.host.dispatches.accept_job(job.tenant_id, job.dispatch_id) {
+                return
+            }
+            let .Some(claims) = d.conns[idx].claims else { return }
+            let .Some(tenant_view) = d.host.tenants.lookup(claims.api_key) else { return }
+            let tenant = tenant_view.clone()
+            let now_s = now_ms / 1000
+            let agent_id = if !avail.participant_identity.is_empty() {
+                avail.participant_identity
+            } else {
+                job.agent_identity.clone()
+            }
+            let agent_claims = AuthClaims {
+                tenant_id: tenant.tenant_id.clone(),
+                api_key: tenant.api_key.clone(),
+                identity: agent_id,
+                name: if !avail.participant_name.is_empty() {
+                    avail.participant_name
+                } else if job.agent_name == AUX_AGENT_NAME { "Aux" } else { "Demo" },
+                exp: now_s + 300,
+                nbf: now_s,
+                grant: VideoGrant {
+                    room_join: true,
+                    room_create: false,
+                    room_list: false,
+                    room_admin: false,
+                    room: job.room_name.clone(),
+                    can_publish: true,
+                    can_subscribe: true,
+                    can_publish_data: true,
+                    can_update_own_metadata: true,
+                    agent: true,
+                },
+                voice_attr: .Some("on"),
+            }
+            let .Some(jwt) = sign_hs256_jwt(tenant, agent_claims) else { return }
+            let lk_job = LkJob {
+                id: job.dispatch_id.clone(),
+                job_type: 0u32,
+                room: .Some(LkRoom { sid: "RM_${job.room_name}", name: job.room_name.clone() }),
+                metadata: job.metadata_json.clone(),
+                agent_name: job.agent_name.clone(),
+                dispatch_id: job.dispatch_id.clone(),
+            }
+            d.conns[idx].active_jobs.push(job)
+            let _ = send_server_message(mut d.conns[idx], .Assignment(LkJobAssignment {
+                job: lk_job,
+                url: worker_signal_url(d.host, d.bound_port),
+                token: jwt,
+            }))
+        },
+        .UpdateWorker(uw) => {
+            d.conns[idx].agent_full = uw.status != 0
+        },
+        .UpdateJob(uj) => {
+            if uj.status == 2 || uj.status == 3 {
+                let owned = false
+                let kept: Vec<DispatchJob> = []
+                for aj in d.conns[idx].active_jobs {
+                    if aj.dispatch_id == uj.job_id && !owned {
+                        owned = true
+                    } else {
+                        kept.push(aj.clone())
+                    }
+                }
+                if owned {
+                    d.conns[idx].active_jobs = kept
+                    let _ = d.host.dispatches.complete_job(d.conns[idx].tenant_id, uj.job_id)
+                }
+            }
+        },
+        .Ping(p) => {
+            let _ = send_server_message(mut d.conns[idx], .Pong(LkWorkerPong {
+                last_timestamp: p.timestamp,
+                timestamp: now_ms.to_i64(),
+            }))
+        },
+        .Unknown => {},
+    }
+}
+
+priv fn handle_ws_text_signal(mut d: BloodKitDaemon, idx: u64, payload: [u8]) needs { NativeWebRtc, NativeNet } {
+    let msg_str = match try { std.text.from_utf8_slice(payload)? } {
+        .Ok(s) => s,
+        .Err(_) => { return },
+    }
+    let sig = match try { std.json.decode<SignalInbound>(msg_str)? } {
+        .Ok(s) => s,
+        .Err(_) => {
+            let _ = send_text(mut d.conns[idx], "{\"ok\":false,\"error\":\"malformed_signal\"}")
+            return
+        },
+    }
+    if sig.kind == "sdp_offer" {
+        if !may_publish_source(d.conns[idx], 0u32) {
+            let _ = send_text(mut d.conns[idx], "{\"ok\":false,\"error\":\"forbidden\"}")
+            return
+        }
+        let .Some(offer) = parse_sdp_audio_offer(sig.sdp) else {
+            let _ = send_text(mut d.conns[idx], "{\"ok\":false,\"error\":\"invalid_sdp\"}")
+            return
+        }
+        let .Some(sess) = webrtc_create_ice(false, d.host.node_ip, "", 0u16) else {
+            let _ = send_text(mut d.conns[idx], "{\"ok\":false,\"error\":\"webrtc_init_failed\"}")
+            return
+        }
+        let _ = sess.set_remote_fingerprint(offer.fingerprint_sha256)
+        let .Some(fp) = sess.local_fingerprint() else { sess.close(); return }
+        let .Some(ice_desc) = sess.ice_local_sdp() else { sess.close(); return }
+        let answer = build_sdp_audio_answer(ice_desc, fp, offer.supports_red, offer.playout_delay_ext_id)
+        if d.conns[idx].pub_rtc is .Some(old) {
+            old.close()
+            if d.host.webrtc_sessions_active > 0 { d.host.webrtc_sessions_active -= 1 }
+        }
+        d.conns[idx].pub_rtc = .Some(sess)
+        d.host.webrtc_sessions_active += 1
+        let _ = send_text(mut d.conns[idx], "{\"ok\":true,\"kind\":\"sdp_answer\",\"sdp\":${std.json.encode(answer)}}")
+    } else if sig.kind == "update_metadata" {
+        let ok = match d.conns[idx].claims {
+            .Some(cl) => d.conns[idx].joined_room && d.host.rooms.update_participant_metadata(cl, cl.grant.room, sig.metadata),
+            .None => false,
+        }
+        let msg = if ok { "{\"ok\":true,\"kind\":\"metadata_updated\"}" } else { "{\"ok\":false,\"error\":\"forbidden_metadata\"}" }
+        let _ = send_text(mut d.conns[idx], msg)
+    } else if sig.kind == "data" {
+        let .Some(cl) = d.conns[idx].claims else { return }
+        if !may_send_data(d.conns[idx], 0u32) {
+            let _ = send_text(mut d.conns[idx], "{\"ok\":false,\"error\":\"data_rejected\"}")
+            return
+        }
+        let dp = DataPacket {
+            tenant_id: cl.tenant_id.clone(),
+            room_name: cl.grant.room.clone(),
+            sender_identity: cl.identity.clone(),
+            topic: sig.topic,
+            payload: std.bytes.of_str(sig.payload),
+            reliable: true,
+            epoch: sig.epoch,
+        }
+        let msg = match d.host.rooms.route_data(dp) {
+            .Some(targets) => "{\"ok\":true,\"kind\":\"data_routed\",\"recipients\":${targets.len()}}",
+            .None => "{\"ok\":false,\"error\":\"data_rejected\"}",
+        }
+        let _ = send_text(mut d.conns[idx], msg)
+    } else if sig.kind == "leave" {
+        let _ = send_frame(mut d.conns[idx], .Close, b"")
+        d.conns[idx].closed = true
+    }
+}
+
+priv fn count_sessions(conns: Vec<ClientConn>) -> u64 {
+    let count = 0u64
+    for c in conns { if !c.closed && c.phase != .HttpReading { count += 1 } }
+    count
+}
+
+// Keep room for the next step's clients by closing the oldest connections that have not
+// completed a request. Sessions are never closed, and MAX_SESSIONS keeps enough of the rest.
+priv fn make_room(mut d: BloodKitDaemon) {
+    let keep = MAX_CONNS - MAX_ACCEPTS
+    if d.conns.len() <= keep { return }
+    let excess = d.conns.len() - keep
+    for c in d.conns { if c.closed && excess > 0 { excess -= 1 } }
+    let i = 0u64
+    while i < d.conns.len() && excess > 0 {
+        if !d.conns[i].closed && d.conns[i].phase == .HttpReading {
+            d.conns[i].closed = true
+            excess -= 1
+        }
+        i += 1
+    }
+}
+
+priv fn drain_conn_rx(mut d: BloodKitDaemon, idx: u64, now_ms: u64) needs { NativeCrypto, NativeWebRtc, NativeNet } {
+    let tmp: [u8; 8192] = [0u8; 8192]
+    while true {
+        let n = NativeNet.try_read(d.conns[idx].fd, mut tmp)
+        if n > 0 {
+            let acc = std.bytes.Bytes.with_capacity(d.conns[idx].rx_buf.len() + n.to_u64())
+            acc.push_bytes(d.conns[idx].rx_buf.view_of())
+            acc.push_bytes(tmp[..n.to_u64()])
+            d.conns[idx].rx_buf = std.bytes.Bytes.into_vec(move acc)
+            if d.conns[idx].rx_buf.len() > 262144 {
+                d.conns[idx].closed = true
+                return
+            }
+        } else if n == 0 || n == -2 {
+            d.conns[idx].closed = true
+            break
+        } else {
+            break
+        }
+    }
+
+    if d.conns[idx].phase == .HttpReading {
+        if d.conns[idx].rx_buf.is_empty() { return }
+        let .Some(req) = parse_http_request(d.conns[idx].rx_buf.view_of()) else {
+            if d.conns[idx].closed {
+                let _ = send_bytes(mut d.conns[idx], http_text_response(400u16, "Bad Request", "bad request").view_of())
+            }
+            return
+        }
+        d.conns[idx].rx_buf = []
+        let resume = is_resume_request(req)
+        match d.host.handle_http(req, now_ms) {
+            .Response { bytes } => {
+                let _ = send_bytes(mut d.conns[idx], bytes.view_of())
+                d.conns[idx].closed = true
+                d.completed_http += 1
+                evict_removed_members(mut d, now_ms)
+            },
+            .WsUpgrade { response_bytes, claims, is_agent, proto_mode } => {
+                if count_sessions(d.conns) >= MAX_SESSIONS {
+                    let _ = send_bytes(mut d.conns[idx], http_cors_text_response(503u16, "Service Unavailable", "session limit reached").view_of())
+                    d.conns[idx].closed = true
+                    d.completed_http += 1
+                    return
+                }
+                if !send_bytes(mut d.conns[idx], response_bytes.view_of()) {
+                    d.conns[idx].closed = true
+                    return
+                }
+                let psid = "PA_${d.next_sid_num}"
+                d.next_sid_num += 1
+                d.conns[idx].participant_sid = psid
+                d.conns[idx].tenant_id = claims.tenant_id.clone()
+                d.conns[idx].room_name = claims.grant.room.clone()
+                d.conns[idx].identity = claims.identity.clone()
+                d.conns[idx].claims = .Some(claims.clone())
+                d.conns[idx].proto_mode = proto_mode
+                d.conns[idx].phase = if is_agent { .AgentWs } else { .RtcWs }
+
+                if !is_agent && proto_mode && resume {
+                    require_rejoin(mut d, idx)
+                } else if !is_agent && proto_mode {
+                    init_rtc_proto_session(mut d, idx, now_ms)
+                } else {
+                    // JSON text WS mode (or /agent join when room is specified in token)
+                    let role: ParticipantRole = if is_agent { .Agent } else { .Visitor }
+                    if !claims.grant.room.is_empty() {
+                        if d.host.rooms.join_participant(claims, claims.grant.room, role, .Red, now_ms) {
+                            d.conns[idx].joined_room = true
+                            d.host.participants_active += 1
+                        }
+                    }
+                }
+            },
+        }
+        return
+    }
+
+    // WebSocket frame parsing loop (handles multiple frames arriving in one TCP read)
+    while !d.conns[idx].closed && !d.conns[idx].rx_buf.is_empty() {
+        let .Some((frame, consumed)) = decode_ws_frame(d.conns[idx].rx_buf.view_of()) else {
+            break
+        }
+        let rem = std.bytes.Bytes.new()
+        let full = d.conns[idx].rx_buf.view_of()
+        if consumed < full.len() {
+            rem.push_bytes(full[consumed..])
+        }
+        d.conns[idx].rx_buf = std.bytes.Bytes.into_vec(move rem)
+
+        match frame.opcode {
+            .Close => {
+                let _ = send_frame(mut d.conns[idx], .Close, b"")
+                d.conns[idx].closed = true
+            },
+            .Ping => {
+                let _ = send_frame(mut d.conns[idx], .Pong, frame.payload.view_of())
+            },
+            .Pong => {},
+            .Binary => {
+                if d.conns[idx].phase == .RtcWs {
+                    handle_rtc_proto_request(mut d, idx, frame.payload.view_of(), now_ms)
+                } else if d.conns[idx].phase == .AgentWs {
+                    handle_agent_proto_message(mut d, idx, frame.payload.view_of(), now_ms)
+                }
+            },
+            .Text => {
+                handle_ws_text_signal(mut d, idx, frame.payload.view_of())
+            },
+        }
+    }
+}
+
+// Workers answer an offer before starting the job, so a silent one gives way to a standby quickly.
+priv fn offer_timeout_ms() -> u64 { 5000 }
+
+// A worker may decline while draining. A fresh registration can still
+// serve this job, but do not immediately offer it back to the same socket.
+priv fn release_to_standby(mut d: BloodKitDaemon, idx: u64, job: DispatchJob) {
+    if d.host.dispatches.release_offer(job.tenant_id, job.dispatch_id) {
+        let missed: Vec<str> = []
+        for id in d.conns[idx].missed_offers {
+            if d.host.dispatches.still_pending(job.tenant_id, id) { missed.push(id.clone()) }
+        }
+        missed.push(job.dispatch_id.clone())
+        d.conns[idx].missed_offers = missed
+    }
+}
+
+priv fn release_unanswered_offers(mut d: BloodKitDaemon, idx: u64, now_ms: u64) {
+    let waiting: Vec<DispatchJob> = []
+    let expired: Vec<DispatchJob> = []
+    for offer in d.conns[idx].pending_offers {
+        if now_ms < offer.offered_at_ms || now_ms - offer.offered_at_ms < offer_timeout_ms() {
+            waiting.push(offer.clone())
+        } else {
+            expired.push(offer.clone())
+        }
+    }
+    d.conns[idx].pending_offers = waiting
+    for job in expired { release_to_standby(mut d, idx, job) }
+}
+
+priv fn mark_negotiated_tracks(mut c: ClientConn, answer: SdpAudioOffer) {
+    let k = 0u64
+    while k < c.sub_tracks.len() {
+        for section in answer.sections {
+            if section.kind == .Audio && section.mid == c.sub_tracks[k].mid && section.direction != "inactive" {
+                c.sub_tracks[k].negotiated = true
+            }
+        }
+        k += 1
+    }
+}
+
+// Tell each publisher, once per track, that a subscriber can now receive it. The agents SDK
+// plays nothing before this, so call it only when the subscriber's transport is up: earlier,
+// the start of the agent's speech would be lost.
+priv fn report_subscribed_tracks(mut d: BloodKitDaemon, idx: u64) needs { NativeNet } {
+    let k = 0u64
+    while k < d.conns[idx].sub_tracks.len() {
+        if d.conns[idx].sub_tracks[k].active && d.conns[idx].sub_tracks[k].negotiated && !d.conns[idx].sub_tracks[k].reported {
+            d.conns[idx].sub_tracks[k].reported = true
+            let publisher_sid = d.conns[idx].sub_tracks[k].publisher_sid.clone()
+            let track_sid = d.conns[idx].sub_tracks[k].track_sid.clone()
+            let j = 0u64
+            while j < d.conns.len() {
+                if !d.conns[j].closed && d.conns[j].participant_sid == publisher_sid {
+                    let t = 0u64
+                    while t < d.conns[j].published_tracks.len() {
+                        if d.conns[j].published_tracks[t].sid == track_sid && !d.conns[j].published_tracks[t].subscriber_reported {
+                            d.conns[j].published_tracks[t].subscriber_reported = true
+                            let _ = send_signal_response(mut d.conns[j], .TrackSubscribed(track_sid.clone()))
+                        }
+                        t += 1
+                    }
+                }
+                j += 1
+            }
+        }
+        k += 1
+    }
+}
+
+// The identity peers see on an RPC or stream packet: always the sender's own, with one exception.
+// An agent publishes a visitor's speech as an lk.transcription text stream in the visitor's name.
+// Only the stream's header names the speaker; chunks and trailers follow it by stream id.
+priv fn packet_identity(room: Room, sender_id: str, claimed: str, field: u32, body: view [u8]) -> str {
+    let trusted = match room.participants.get_view(sender_id) {
+        .Some(p) => p.grant.agent,
+        .None => false,
+    }
+    if trusted && field == data_stream_header_field()
+        && room.participants.get_view(claimed).is_some() {
+        if decode_stream_header_topic(body) is .Some(topic) {
+            if topic == "lk.transcription" { return claimed.clone() }
+        }
+    }
+    sender_id.clone()
+}
+
+priv fn pump_webrtc_and_agents(mut d: BloodKitDaemon, now_ms: u64) needs { NativeWebRtc, NativeNet } {
+    pump_native_demo_jobs(mut d, now_ms)
+    d.sync_native_participants(now_ms)
+    let i = 0u64
+    while i < d.conns.len() {
+        if d.conns[i].closed {
+            i += 1
+            continue
+        }
+        if d.conns[i].phase == .AgentWs && d.conns[i].agent_registered {
+            if !d.conns[i].pending_offers.is_empty() { release_unanswered_offers(mut d, i, now_ms) }
+            if !d.conns[i].agent_full && !is_native_agent(d.host, d.conns[i].tenant_id, d.conns[i].agent_name) {
+                if d.host.dispatches.claim_pending_job_except(d.conns[i].tenant_id, d.conns[i].agent_name, d.conns[i].missed_offers) is .Some(claimed) {
+                    let job = claimed
+                    job.offered_at_ms = now_ms
+                    let lk_job = LkJob {
+                        id: job.dispatch_id.clone(),
+                        job_type: 0u32,
+                        room: .Some(LkRoom { sid: "RM_${job.room_name}", name: job.room_name.clone() }),
+                        metadata: job.metadata_json.clone(),
+                        agent_name: job.agent_name.clone(),
+                        dispatch_id: job.dispatch_id.clone(),
+                    }
+                    let _ = send_server_message(mut d.conns[i], .Availability(LkAvailabilityReq {
+                        job: lk_job,
+                        resuming: false,
+                    }))
+                    d.conns[i].pending_offers.push(job)
+                }
+            }
+            // Terminate active jobs whose room has been deleted.
+            if !d.conns[i].active_jobs.is_empty() {
+                let still_active: Vec<DispatchJob> = []
+                for aj in d.conns[i].active_jobs {
+                    if d.host.rooms.get_room(aj.tenant_id, aj.room_name).is_none() {
+                        let _ = send_server_message(mut d.conns[i], .Termination(LkJobTermination {
+                            job_id: aj.dispatch_id.clone(),
+                        }))
+                        let _ = d.host.dispatches.complete_job(aj.tenant_id, aj.dispatch_id)
+                    } else {
+                        still_active.push(aj.clone())
+                    }
+                }
+                d.conns[i].active_jobs = still_active
+            }
+            i += 1
+            continue
+        }
+
+        if d.conns[i].phase != .RtcWs {
+            i += 1
+            continue
+        }
+
+        // 1. Poll publisher PC: ICE trickle, DTLS, RTP SFU forwarding, RTCP, SCTP DataChannel
+        if d.conns[i].pub_rtc is .Some(ps) {
+            let _ = ps.poll_transport()
+            let _ = ps.dtls_step()
+            if d.conns[i].proto_mode {
+                while true {
+                    match ps.ice_pop_local_candidate() {
+                        .Some(cand) => {
+                            let _ = send_signal_response(mut d.conns[i], .Trickle(LkTrickleRequest {
+                                candidate_init: make_trickle_json(cand),
+                                target: 0u32,
+                                final_cand: false,
+                            }))
+                        },
+                        .None => { break },
+                    }
+                }
+            }
+            let listener = native_listener(d, d.conns[i])
+            // Drain inbound RTP -> BloodKit SFU Forwarder -> subscribed peers' Subscriber PCs
+            let rtp_budget = 0u64
+            while rtp_budget < 64 {
+                let .Some(raw_rtp) = ps.recv_rtp() else { break }
+                d.host.srtp_packets_unprotected += 1
+                rtp_budget += 1
+                if !may_send_rtp(d.conns[i]) { continue }
+                let .Some(parsed) = parse_rtp_with_ext_id(raw_rtp.view_of(), d.conns[i].pub_playout_ext_id) else {
+                    continue
+                }
+                let frame = parsed
+                // Normalize negotiated dynamic RED/Opus payload types to canonical 63/111 for ForwarderRegistry
+                if d.conns[i].pub_red_pt > 0 && frame.payload_type == d.conns[i].pub_red_pt {
+                    frame.payload_type = red_payload_type()
+                    frame.codec = .Red
+                } else if d.conns[i].pub_opus_pt > 0 && frame.payload_type == d.conns[i].pub_opus_pt {
+                    frame.payload_type = opus_payload_type()
+                    frame.codec = .Opus
+                }
+                let missing = d.conns[i].pub_rtcp.observe_rtp(frame.ssrc, frame.sequence_number)
+                if !missing.is_empty() {
+                    let rtcp_out = d.conns[i].pub_rtcp.build_rr_and_nack(frame.ssrc, missing)
+                    if !rtcp_out.is_empty() {
+                        let _ = ps.send_rtcp(rtcp_out.view_of())
+                    }
+                }
+
+                let tenant_id = d.conns[i].tenant_id.clone()
+                let room_name = d.conns[i].room_name.clone()
+                let sender_id = d.conns[i].identity.clone()
+                let sender_sid = d.conns[i].participant_sid.clone()
+                let delivered = d.host.forwarder.forward_rtp(tenant_id, room_name, sender_id, frame)
+                for dpkt in delivered {
+                    if listener is .Some(active) {
+                        if dpkt.subscriber_id == active.job.agent_identity {
+                            receive_native_audio(mut d, active.job.dispatch_id, i, dpkt.frame)
+                            continue
+                        }
+                    }
+                    let j = 0u64
+                    while j < d.conns.len() {
+                        if j != i && !d.conns[j].closed && d.conns[j].phase == .RtcWs && may_subscribe(d.conns[j]) {
+                            if d.conns[j].tenant_id == tenant_id && d.conns[j].room_name == room_name && d.conns[j].identity == dpkt.subscriber_id {
+                                if d.conns[j].sub_rtc is .Some(target_sub) {
+                                    let out_frame = dpkt.frame
+                                    // Match subscriber's active advertised m=audio a=ssrc for this publisher_sid
+                                    let bind_idx: Option<u64> = .None
+                                    let k = 0u64
+                                    while k < d.conns[j].sub_tracks.len() {
+                                        if d.conns[j].sub_tracks[k].active && d.conns[j].sub_tracks[k].publisher_sid == sender_sid {
+                                            out_frame.ssrc = d.conns[j].sub_tracks[k].out_ssrc
+                                            bind_idx = .Some(k)
+                                            break
+                                        }
+                                        k += 1
+                                    }
+                                    if marshal_rtp(out_frame, d.conns[j].sub_playout_ext_id) is .Some(out_wire) {
+                                        if target_sub.send_rtp(out_wire.view_of()).is_some() {
+                                            d.host.srtp_packets_protected += 1
+                                            if bind_idx is .Some(bk) {
+                                                remember_rtp(mut d.conns[j].sub_tracks[bk].retransmit, out_wire.view_of(), now_ms)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        j += 1
+                    }
+                }
+            }
+            // Drain inbound RTCP on Publisher PC
+            while true {
+                let .Some(raw_rtcp) = ps.recv_rtcp() else { break }
+                let _ = d.conns[i].pub_rtcp.ingest_rtcp(raw_rtcp.view_of())
+            }
+            // Drain inbound SCTP DataChannel packets on Publisher PC -> route UserPacket + RPC/DataStream to room peers
+            let dc_budget = 0u64
+            let native_overflow = false
+            while dc_budget < 64 {
+                let .Some((dc_bytes, is_rel)) = ps.recv_dc() else { break }
+                dc_budget += 1
+                let .Some(lk_dp) = decode_data_packet(dc_bytes.view_of()) else { continue }
+                if !may_send_data(d.conns[i], lk_dp.raw_oneof_field) { continue }
+                let tenant_id = d.conns[i].tenant_id.clone()
+                let room_name = d.conns[i].room_name.clone()
+                let sender_id = d.conns[i].identity.clone()
+                let sender_sid = d.conns[i].participant_sid.clone()
+
+                let out_wire: Vec<u8> = []
+                let allowed_targets: Vec<str> = []
+                let dest_filter: Vec<str> = []
+                let dest_sids: Vec<str> = []
+
+                if lk_dp.user is .Some(user_pkt) {
+                    let pkt_epoch = extract_epoch_from_payload(user_pkt.topic, user_pkt.payload.view_of())
+                    let room_dp = DataPacket {
+                        tenant_id: tenant_id.clone(),
+                        room_name: room_name.clone(),
+                        sender_identity: sender_id.clone(),
+                        topic: user_pkt.topic.clone(),
+                        payload: user_pkt.payload.clone(),
+                        reliable: is_rel,
+                        epoch: pkt_epoch,
+                    }
+                    let .Some(targets) = d.host.rooms.route_data(room_dp) else { continue }
+                    allowed_targets = targets
+                    dest_sids = user_pkt.destination_sids.clone()
+                    let out_user = LkUserPacket {
+                        participant_sid: sender_sid.clone(),
+                        payload: user_pkt.payload,
+                        destination_sids: user_pkt.destination_sids,
+                        topic: user_pkt.topic,
+                        participant_identity: sender_id.clone(),
+                        destination_identities: user_pkt.destination_identities.clone(),
+                    }
+                    let out_dp = LkDataPacket {
+                        kind: if is_rel { 0u32 } else { 1u32 },
+                        user: .Some(out_user),
+                        participant_identity: sender_id.clone(),
+                        destination_identities: lk_dp.destination_identities.clone(),
+                        sequence: lk_dp.sequence,
+                        participant_sid: sender_sid,
+                        raw_oneof_field: 0u32,
+                        raw_oneof_bytes: [],
+                    }
+                    out_wire = encode_data_packet(out_dp)
+                    dest_filter = if !lk_dp.destination_identities.is_empty() {
+                        lk_dp.destination_identities
+                    } else {
+                        user_pkt.destination_identities
+                    }
+                } else if lk_dp.raw_oneof_field > 0 {
+                    // Forward LiveKit RPC (RpcRequest/RpcAck/RpcResponse) and DataStream (Header/Chunk/Trailer)
+                    // after verifying sender room membership and can_publish_data permission.
+                    let .Some(room_view) = d.host.rooms.get_room(tenant_id, room_name) else { continue }
+                    let .Some(sender_p) = room_view.participants.get_view(sender_id) else { continue }
+                    if !sender_p.grant.can_publish_data { continue }
+                    let shown_identity = packet_identity(room_view, sender_id, lk_dp.participant_identity, lk_dp.raw_oneof_field, lk_dp.raw_oneof_bytes.view_of())
+                    for pid in room_view.participants.keys_view() {
+                        if pid != sender_id {
+                            allowed_targets.push(pid.clone())
+                        }
+                    }
+                    let out_dp = LkDataPacket {
+                        kind: if is_rel { 0u32 } else { 1u32 },
+                        user: .None,
+                        participant_identity: shown_identity,
+                        destination_identities: lk_dp.destination_identities.clone(),
+                        sequence: lk_dp.sequence,
+                        participant_sid: sender_sid,
+                        raw_oneof_field: lk_dp.raw_oneof_field,
+                        raw_oneof_bytes: lk_dp.raw_oneof_bytes,
+                    }
+                    out_wire = encode_data_packet(out_dp)
+                    dest_filter = lk_dp.destination_identities
+                } else {
+                    continue
+                }
+
+                let j = 0u64
+                while j < d.conns.len() {
+                    if j != i && !d.conns[j].closed && d.conns[j].phase == .RtcWs && d.conns[j].proto_mode {
+                        if d.conns[j].tenant_id == tenant_id && d.conns[j].room_name == room_name {
+                            let in_allowed = for a in allowed_targets {
+                                if a == d.conns[j].identity { break true }
+                            } else { false }
+                            if in_allowed && is_addressed(d.conns[j], dest_filter, dest_sids) {
+                                let sub = d.conns[j].sub_rtc
+                                if !deliver_data(mut d.conns[j].pending_dc_out, sub, out_wire, is_rel) {
+                                    require_rejoin(mut d, j)
+                                }
+                            }
+                        }
+                    }
+                    j += 1
+                }
+                if listener is .Some(active) {
+                    let addressed = allowed_targets.contains(active.job.agent_identity)
+                        && names_participant(active.job.agent_identity, active.participant_sid, dest_filter, dest_sids)
+                    if addressed && !receive_native_data(mut d, active.job.dispatch_id, d.conns[i].participant_sid.clone(), out_wire, is_rel) {
+                        native_overflow = true
+                        break
+                    }
+                }
+            }
+            // The transport or a native inbox lost a reliable message, and all those before it
+            // are now routed.
+            if native_overflow || (ps.dc_state() & 8) != 0 {
+                // Keep the loss visible to the driver after the visitor disconnects.
+                if listener is .Some(active) {
+                    let slot = native_inbox_slot(mut d, active.job.dispatch_id, d.conns[i].participant_sid.clone())
+                    d.native_inboxes[slot].input = .Overflowed
+                }
+                require_rejoin(mut d, i)
+                i += 1
+                continue
+            }
+        }
+
+        // 2. Poll subscriber PC: ICE trickle, DTLS, pending outbound DCs, RTCP
+        if d.conns[i].sub_rtc is .Some(ss) {
+            let _ = ss.poll_transport()
+            if ss.dtls_step() == 2 { report_subscribed_tracks(mut d, i) }
+            if d.conns[i].proto_mode {
+                while true {
+                    match ss.ice_pop_local_candidate() {
+                        .Some(cand) => {
+                            let _ = send_signal_response(mut d.conns[i], .Trickle(LkTrickleRequest {
+                                candidate_init: make_trickle_json(cand),
+                                target: 1u32,
+                                final_cand: false,
+                            }))
+                        },
+                        .None => { break },
+                    }
+                }
+            }
+            if !d.conns[i].pending_dc_out.is_empty() && (ss.dc_state() & 3) == 3 {
+                flush_data(mut d.conns[i].pending_dc_out, ss)
+            }
+            while true {
+                let .Some(raw_rtcp) = ss.recv_rtcp() else { break }
+                let sent = handle_subscriber_rtcp(mut d.conns[i], ss, raw_rtcp.view_of(), now_ms)
+                d.host.srtp_packets_protected += sent
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn handle_subscriber_rtcp(mut c: ClientConn, ss: WebRtcSession, raw_rtcp: [u8], now_ms: u64) -> u64 needs { NativeWebRtc } {
+    let retransmitted = 0u64
+    let .Some(pkts) = c.sub_rtcp.ingest_rtcp(raw_rtcp) else { return 0u64 }
+    for pkt in pkts {
+        if pkt is .Nack { nack } {
+            let bind_idx: Option<u64> = .None
+            let k = 0u64
+            while k < c.sub_tracks.len() {
+                if c.sub_tracks[k].active && c.sub_tracks[k].out_ssrc == nack.media_ssrc {
+                    bind_idx = .Some(k)
+                    break
+                }
+                k += 1
+            }
+            let .Some(bk) = bind_idx else { continue }
+            let budget = 0u64
+            for seq in nack.missing_seqs {
+                if budget >= 64 { break }
+                budget += 1
+                if take_retransmit(mut c.sub_tracks[bk].retransmit, nack.media_ssrc, seq, now_ms) is .Some(wire) {
+                    if ss.send_rtp(wire.view_of()).is_some() {
+                        retransmitted += 1
+                    }
+                }
+            }
+        }
+    }
+    retransmitted
+}
+
+priv fn cleanup_closed_conns(mut d: BloodKitDaemon, now_ms: u64) needs { NativeWebRtc, NativeNet } {
+    let any_closed = for c in d.conns {
+        if c.closed { break true }
+    } else { false }
+    if !any_closed { return }
+
+    let kept: Vec<ClientConn> = []
+    let departed: Vec<(str, str, LkParticipantInfo)> = []
+    for c in d.conns {
+        if !c.closed {
+            kept.push(c.clone())
+            continue
+        }
+        if c.phase == .AgentWs {
+            for offer in c.pending_offers {
+                let _ = d.host.dispatches.release_offer(offer.tenant_id, offer.dispatch_id)
+            }
+        }
+        if c.pub_rtc is .Some(ps) {
+            ps.close()
+            if d.host.webrtc_sessions_active > 0 { d.host.webrtc_sessions_active -= 1 }
+        }
+        if c.sub_rtc is .Some(ss) {
+            ss.close()
+            if d.host.webrtc_sessions_active > 0 { d.host.webrtc_sessions_active -= 1 }
+        }
+        if c.joined_room {
+            d.host.forwarder.remove_participant(c.tenant_id, c.room_name, c.identity)
+            let _ = d.host.rooms.leave_participant(c.tenant_id, c.room_name, c.identity, now_ms)
+            if d.host.participants_active > 0 { d.host.participants_active -= 1 }
+            if c.phase == .RtcWs && c.proto_mode {
+                departed.push((c.tenant_id.clone(), c.room_name.clone(), build_lk_participant_info(c, 3u32)))
+            }
+        }
+        if !c.tx.is_empty() && d.draining.len() < MAX_DRAINING {
+            d.draining.push(DrainingSocket { fd: c.fd, tx: c.tx.clone(), deadline_ms: now_ms + DRAIN_TIMEOUT_MS })
+        } else {
+            NativeNet.close(c.fd)
+        }
+    }
+    d.conns = kept
+
+    for dep in departed { announce_departure(mut d, dep.0, dep.1, dep.2) }
+}
+
+// Finish the last writes of ended sessions, closing each socket when it is done, has
+// failed or has run out of time. Entry k was polled at ready[first + k].
+priv fn pump_draining(mut d: BloodKitDaemon, ready: [u8], first: u64, now_ms: u64) needs { NativeNet } {
+    let k = d.draining.len()
+    while k > 0 {
+        k -= 1
+        let fd = d.draining[k].fd
+        let open = now_ms < d.draining[k].deadline_ms
+        if open && first + k < ready.len() && (ready[first + k] & NET_WRITE) != 0 {
+            open = flush_tx(fd, mut d.draining[k].tx) && !d.draining[k].tx.is_empty()
+        }
+        if !open {
+            NativeNet.close(fd)
+            let _ = d.draining.swap_remove(k) ?? return
+        }
+    }
+}
+
+pub fn BloodKitDaemon.step(mut d: BloodKitDaemon, poll_timeout_ms: i32) needs { NativeCrypto, NativeWebRtc, NativeNet } {
+    let _ = d.step_with_replies(poll_timeout_ms, [])
+}
+
+// Process leave and cancellation signals before sending any worker output.
+// The caller gets receipts in input order, even when a job has been released.
+pub fn BloodKitDaemon.step_with_replies(mut d: BloodKitDaemon, poll_timeout_ms: i32, replies: [NativeReply])
+    -> Vec<NativeReceipt> needs { NativeCrypto, NativeWebRtc, NativeNet } {
+    let n = d.conns.len() + 1
+    let fds: Vec<i32> = [d.listen_fd]
+    let interest: Vec<u8> = [NET_READ]
+    // Ask about writing only while bytes wait, or an idle socket would wake every poll.
+    for c in d.conns {
+        fds.push(c.fd)
+        interest.push(if c.tx.is_empty() { NET_READ } else { NET_READ | NET_WRITE })
+    }
+    for s in d.draining {
+        fds.push(s.fd)
+        interest.push(NET_WRITE)
+    }
+    let ready: Vec<u8> = Vec.filled(fds.len(), 0u8)
+    let _ = NativeNet.poll_fds(fds.view_of(), interest.view_of(), if replies.is_empty() { poll_timeout_ms } else { 0 }, mut ready.view_of_mut())
+    let now_ms = NativeNet.now_ms()
+
+    // Expire dispatches before processing a late worker answer or reusing a room name.
+    d.host.expire_rooms(now_ms)
+
+    pump_draining(mut d, ready.view_of(), n, now_ms)
+
+    // Accept all pending incoming TCP connections without blocking
+    if ready[0] != 0 {
+        let accepted = 0u64
+        while accepted < MAX_ACCEPTS {
+            let cfd = NativeNet.accept(d.listen_fd, 0)
+            if cfd < 0 { break }
+            accepted += 1
+            if NativeNet.set_nonblock(cfd) != 1 {
+                NativeNet.close(cfd)
+                continue
+            }
+            d.conns.push(ClientConn {
+                fd: cfd,
+                closed: false,
+                tx: std.bytes.Bytes.new(),
+                tx_failed: false,
+                phase: .HttpReading,
+                rx_buf: [],
+                claims: .None,
+                participant_sid: "",
+                tenant_id: "",
+                room_name: "",
+                identity: "",
+                joined_room: false,
+                proto_mode: false,
+                version: 1u32,
+                profile: .None,
+                pub_rtc: .None,
+                pub_tcp_port: 0u16,
+                pub_sdp_ver: 1u64,
+                pub_remote_ufrag: "",
+                pub_playout_ext_id: 0u8,
+                pub_opus_pt: 111u8,
+                pub_red_pt: 63u8,
+                pub_rtcp: RtcpTracker.new(0x424B0001u32),
+                sub_rtc: .None,
+                sub_tcp_port: 0u16,
+                sub_sdp_ver: 1u64,
+                sub_remote_ufrag: "",
+                sub_codec: .Opus,
+                sub_playout_ext_id: 0u8,
+                sub_rtcp: RtcpTracker.new(0x424B0002u32),
+                published_tracks: [],
+                sub_tracks: [],
+                pending_dc_out: [],
+                agent_worker_id: "",
+                agent_name: "",
+                agent_registered: false,
+                agent_full: false,
+                pending_offers: [],
+                missed_offers: [],
+                active_jobs: [],
+            })
+        }
+    }
+
+    // Drain readable client sockets, then resume their queued writes
+    let i = 0u64
+    while i < n - 1 {
+        if (ready[i + 1] & NET_READ) != 0 && !d.conns[i].closed {
+            drain_conn_rx(mut d, i, now_ms)
+        }
+        if (ready[i + 1] & NET_WRITE) != 0 && !flush_tx(d.conns[i].fd, mut d.conns[i].tx) {
+            fail_tx(mut d.conns[i])
+        }
+        i += 1
+    }
+
+    // Drive active WebRTC transports (ICE/DTLS/SRTP/SRTCP/SCTP) and agent dispatch offers
+    pump_webrtc_and_agents(mut d, now_ms)
+
+    // Clean up disconnected sessions
+    make_room(mut d)
+    cleanup_closed_conns(mut d, now_ms)
+    let receipts = deliver_replies(mut d, replies, now_ms)
+    sync_native_inboxes(mut d)
+    receipts
+}
+
+pub fn BloodKitDaemon.close_all(mut d: BloodKitDaemon) needs { NativeWebRtc, NativeNet } {
+    let ids: Vec<str> = [active.job.dispatch_id.clone() for active in d.native_demo_jobs]
+    for id in ids {
+        let _ = d.end_native_participant(id, NativeNet.now_ms())
+    }
+    let i = 0u64
+    while i < d.conns.len() {
+        d.conns[i].closed = true
+        i += 1
+    }
+    cleanup_closed_conns(mut d, NativeNet.now_ms())
+    for s in d.draining { NativeNet.close(s.fd) }
+    d.draining = []
+}
+
+// Single-connection helper preserved for existing deterministic E2E tests. It serves one
+// client at a time, so its writes may wait.
+priv fn ws_send_text(fd: i32, text: str) -> bool needs { NativeNet } {
+    let frame = encode_ws_frame(.Text, std.bytes.of_str(text).view_of(), false, [0u8, 0u8, 0u8, 0u8])
+    NativeNet.write_all(fd, frame.view_of()) == 1
+}
+
+priv fn read_complete_http_request(fd: i32) -> Option<HttpRequest> needs { NativeNet } {
+    let acc = std.bytes.Bytes.new()
+    let reads = 0u64
+    while reads < 16 && acc.len() < 65536 {
+        let .Some(chunk) = net_read_chunk(fd, 2000) else { break }
+        acc.push_bytes(chunk.view_of())
+        if parse_http_request(acc.view_of()) is .Some(req) {
+            return .Some(req)
+        }
+        reads += 1
+    }
+    parse_http_request(acc.view_of())
+}
+
+priv fn serve_tcp_connection(mut h: BloodKitHost, fd: i32, now_ms: u64) needs { NativeCrypto, NativeWebRtc, NativeNet } {
+    let .Some(req) = read_complete_http_request(fd) else {
+        let _ = NativeNet.write_all(fd, http_text_response(400u16, "Bad Request", "bad request").view_of())
+        NativeNet.close(fd)
+        return
+    }
+    match h.handle_http(req, now_ms) {
+        .Response { bytes } => {
+            let _ = NativeNet.write_all(fd, bytes.view_of())
+            NativeNet.close(fd)
+        },
+        .WsUpgrade { response_bytes, claims, is_agent, proto_mode: _ } => {
+            if NativeNet.write_all(fd, response_bytes.view_of()) != 1 {
+                NativeNet.close(fd)
+                return
+            }
+            let role: ParticipantRole = if is_agent { .Agent } else { .Visitor }
+            let joined = h.rooms.join_participant(claims, claims.grant.room, role, .Red, now_ms)
+            if joined { h.participants_active += 1 }
+            let rtc_opt: Option<WebRtcSession> = .None
+            let open = true
+            while open {
+                let .Some(chunk) = net_read_chunk(fd, 2000) else { break }
+                let .Some((frame, _)) = decode_ws_frame(chunk.view_of()) else { break }
+                match frame.opcode {
+                    .Close => {
+                        let _ = NativeNet.write_all(fd, encode_ws_frame(.Close, b"", false, [0u8, 0u8, 0u8, 0u8]).view_of())
+                        open = false
+                    },
+                    .Ping => {
+                        let _ = NativeNet.write_all(fd, encode_ws_frame(.Pong, frame.payload.view_of(), false, [0u8, 0u8, 0u8, 0u8]).view_of())
+                    },
+                    .Pong => {},
+                    .Binary => {},
+                    .Text => {
+                        let msg_str = match try { std.text.from_utf8_slice(frame.payload.view_of())? } {
+                            .Ok(s) => s,
+                            .Err(_) => { continue },
+                        }
+                        let sig = match try { std.json.decode<SignalInbound>(msg_str)? } {
+                            .Ok(s) => s,
+                            .Err(_) => {
+                                let _ = ws_send_text(fd, "{\"ok\":false,\"error\":\"malformed_signal\"}")
+                                continue
+                            },
+                        }
+                        if sig.kind == "sdp_offer" {
+                            let .Some(offer) = parse_sdp_audio_offer(sig.sdp) else {
+                                let _ = ws_send_text(fd, "{\"ok\":false,\"error\":\"invalid_sdp\"}")
+                                continue
+                            }
+                            let .Some(sess) = webrtc_create_ice(false, h.node_ip, "", 0u16) else {
+                                let _ = ws_send_text(fd, "{\"ok\":false,\"error\":\"webrtc_init_failed\"}")
+                                continue
+                            }
+                            let _ = sess.set_remote_fingerprint(offer.fingerprint_sha256)
+                            let .Some(fp) = sess.local_fingerprint() else { sess.close(); continue }
+                            let .Some(ice_desc) = sess.ice_local_sdp() else { sess.close(); continue }
+                            let answer = build_sdp_audio_answer(ice_desc, fp, offer.supports_red, offer.playout_delay_ext_id)
+                            if rtc_opt is .Some(old) {
+                                old.close()
+                                if h.webrtc_sessions_active > 0 { h.webrtc_sessions_active -= 1 }
+                            }
+                            rtc_opt = .Some(sess)
+                            h.webrtc_sessions_active += 1
+                            let _ = ws_send_text(fd, "{\"ok\":true,\"kind\":\"sdp_answer\",\"sdp\":${std.json.encode(answer)}}")
+                        } else if sig.kind == "update_metadata" {
+                            let ok = h.rooms.update_participant_metadata(claims, claims.grant.room, sig.metadata)
+                            let msg = if ok { "{\"ok\":true,\"kind\":\"metadata_updated\"}" } else { "{\"ok\":false,\"error\":\"forbidden_metadata\"}" }
+                            let _ = ws_send_text(fd, msg)
+                        } else if sig.kind == "data" {
+                            let dp = DataPacket {
+                                tenant_id: claims.tenant_id.clone(),
+                                room_name: claims.grant.room.clone(),
+                                sender_identity: claims.identity.clone(),
+                                topic: sig.topic,
+                                payload: std.bytes.of_str(sig.payload),
+                                reliable: true,
+                                epoch: sig.epoch,
+                            }
+                            let msg = match h.rooms.route_data(dp) {
+                                .Some(targets) => "{\"ok\":true,\"kind\":\"data_routed\",\"recipients\":${targets.len()}}",
+                                .None => "{\"ok\":false,\"error\":\"data_rejected\"}",
+                            }
+                            let _ = ws_send_text(fd, msg)
+                        } else if sig.kind == "leave" {
+                            let _ = NativeNet.write_all(fd, encode_ws_frame(.Close, b"", false, [0u8, 0u8, 0u8, 0u8]).view_of())
+                            open = false
+                        }
+                    },
+                }
+            }
+            if rtc_opt is .Some(sess) {
+                sess.close()
+                if h.webrtc_sessions_active > 0 { h.webrtc_sessions_active -= 1 }
+            }
+            if joined {
+                h.forwarder.remove_participant(claims.tenant_id, claims.grant.room, claims.identity)
+                let _ = h.rooms.leave_participant(claims.tenant_id, claims.grant.room, claims.identity, now_ms)
+                if h.participants_active > 0 { h.participants_active -= 1 }
+            }
+            NativeNet.close(fd)
+        },
+    }
+}

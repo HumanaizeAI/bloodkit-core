@@ -1,0 +1,25 @@
+namespace bloodkit_runtime
+
+test "full rejoin before cleanup keeps the replacement and the other tenant" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let clients: Vec<i32> = []
+        let .Some(d) = np_setup(mut clients, 3) else { assert false; return }
+        let t = 1000u64
+        np_join(mut d, 0, "demo", "guest", "lobby", t)
+        np_join(mut d, 1, "bravo", "guest", "lobby", t)
+        assert d.conns[0].joined_room && d.conns[1].joined_room
+
+        // The old socket fails earlier in the same poll cycle as the full join.
+        fail_tx(mut d.conns[0])
+        np_join(mut d, 2, "demo", "guest", "lobby", t + 1)
+        assert d.conns[2].joined_room && !d.conns[2].closed
+        cleanup_closed_conns(mut d, t + 1)
+
+        assert d.conns.len() == 2 && d.host.participants_active == 2
+        for tenant in ["demo", "bravo"] {
+            let .Some(room) = d.host.rooms.get_room(tenant, "lobby") else { assert false; return }
+            assert room.participants.contains("guest")
+        }
+        nk_close(mut d, clients)
+    }
+}

@@ -1,0 +1,222 @@
+// Offline tests for a tenant that serves two external agents, demo and auxiliary-agent.
+// Every deadline uses an injected clock, synthetic credentials, and loopback sockets only.
+namespace bloodkit_runtime
+
+priv fn sa_tenant(id: str, secondary: Option<str>) -> HostTenantJson {
+    let tenant = nk_tenant(id, "demo", false)
+    tenant.secondary_agent_name = secondary.clone()
+    tenant
+}
+
+priv fn sa_registry(secondary: Option<str>) -> Option<DispatchRegistry> {
+    let .Some(host) = BloodKitHost.from_config(nk_cfg([sa_tenant("shared", secondary)])) else { return .None }
+    .Some(host.dispatches)
+}
+
+priv fn sa_create(mut registry: DispatchRegistry, tenant_id: str, agent_name: str, room: str) -> Option<str> {
+    let created = registry.create_dispatch(DispatchRequest {
+        tenant_id: tenant_id.clone(), room_name: room.clone(), agent_name: agent_name.clone(),
+        metadata_json: nk_meta("guide-$room", "visitor-$room"),
+    }, nk_now_ms())
+    let .Some(job) = created else { return .None }
+    assert job.agent_name == agent_name
+    .Some(job.dispatch_id)
+}
+
+priv fn sa_claim(mut registry: DispatchRegistry, agent_name: str) -> Option<str> {
+    let .Some(job) = registry.claim_pending_job("shared", agent_name) else { return .None }
+    assert job.tenant_id == "shared" && job.agent_name == agent_name
+    .Some(job.dispatch_id)
+}
+
+priv fn sa_tenant_json(agent_name: str, extra: str) -> str {
+    nk_json_cfg("{\"tenant_id\":\"shared\",\"api_key\":\"nk-key-shared\",\"api_secret\":\"nk-fixture-secret-at-least-32-bytes-shared\",\"agent_name\":\"$agent_name\",\"max_rooms\":8$extra}")
+}
+
+priv fn sa_offers(d: BloodKitDaemon, idx: u64) -> Vec<str> {
+    [offer.dispatch_id.clone() for offer in d.conns[idx].pending_offers]
+}
+
+priv fn sa_register(mut d: BloodKitDaemon, idx: u64, agent_name: str) needs { NativeCrypto, NativeNet } {
+    let wire = encode_worker_message(.Register(LkRegisterWorkerReq { agent_name: agent_name.clone() }))
+    handle_agent_proto_message(mut d, idx, wire.view_of(), nk_now_ms())
+}
+
+test "secondary agent config is opt-in and reaches dispatch" {
+    let .Some(plain) = parse_host_config_json(sa_tenant_json("demo", "")) else { assert false; return }
+    assert plain.tenants[0].secondary_agent_name.is_none()
+    let .Some(plain_host) = standalone_host(plain) else { assert false; return }
+    assert sa_create(mut plain_host.dispatches, "shared", "demo", "a").is_some()
+    assert sa_create(mut plain_host.dispatches, "shared", "auxiliary-agent", "b").is_none()
+
+    let json = sa_tenant_json("demo", ",\"secondary_agent_name\":\"auxiliary-agent\"")
+    let .Some(cfg) = parse_host_config_json(json) else { assert false; return }
+    let .Some(host) = standalone_host(cfg) else { assert false; return }
+    assert sa_create(mut host.dispatches, "shared", "demo", "a").is_some()
+    assert sa_create(mut host.dispatches, "shared", "auxiliary-agent", "b").is_some()
+}
+
+test "secondary agent config refuses empty, duplicate and mistyped names" {
+    for (agent, extra) in [
+        ("demo", ",\"secondary_agent_name\":\"\""),
+        ("demo", ",\"secondary_agent_name\":\"demo\""),
+        ("demo", ",\"secondary_agent_name\":[\"auxiliary-agent\"]"),
+        ("demo", ",\"secondary_agent_name\":true"),
+        ("", ",\"secondary_agent_name\":\"auxiliary-agent\""),
+    ] {
+        assert parse_host_config_json(sa_tenant_json(agent, extra)).is_none()
+    }
+
+    // Embedders build the configuration without the JSON parser.
+    for (agent, secondary) in [("demo", ""), ("demo", "demo"), ("", "auxiliary-agent")] {
+        let tenant = nk_tenant("shared", agent, false)
+        tenant.secondary_agent_name = .Some(secondary.clone())
+        assert BloodKitHost.from_config(nk_cfg([tenant])).is_none()
+    }
+}
+
+test "secondary agent dispatch refuses missing, unknown and other tenants' names" {
+    let host_cfg = nk_cfg([sa_tenant("shared", .Some("auxiliary-agent")), sa_tenant("solo", .None)])
+    let .Some(host) = BloodKitHost.from_config(host_cfg) else { assert false; return }
+    for name in ["", "Demo", "demo ", "store", "auxiliary-agent-2", "demo,auxiliary-agent"] {
+        assert sa_create(mut host.dispatches, "shared", name, "room").is_none()
+    }
+    assert sa_create(mut host.dispatches, "solo", "auxiliary-agent", "room").is_none()
+    assert sa_create(mut host.dispatches, "missing", "auxiliary-agent", "room").is_none()
+
+    let .Some(id) = sa_create(mut host.dispatches, "shared", "auxiliary-agent", "room") else { assert false; return }
+    for name in ["", "demo", "Auxiliary-Agent", "other"] {
+        assert host.dispatches.claim_pending_job("shared", name).is_none()
+    }
+    assert host.dispatches.claim_pending_job("solo", "auxiliary-agent").is_none()
+    assert sa_claim(mut host.dispatches, "auxiliary-agent") == .Some(id)
+}
+
+test "secondary agent claims skip the other agent's older jobs in either order" {
+    for (older, newer) in [("demo", "auxiliary-agent"), ("auxiliary-agent", "demo")] {
+        let .Some(registry) = sa_registry(.Some("auxiliary-agent")) else { assert false; return }
+        let first = sa_create(mut registry, "shared", older, "one")
+        let second = sa_create(mut registry, "shared", newer, "two")
+        let third = sa_create(mut registry, "shared", older, "three")
+        assert first.is_some() && second.is_some() && third.is_some()
+
+        assert sa_claim(mut registry, newer) == second
+        assert sa_claim(mut registry, newer).is_none()
+        assert sa_claim(mut registry, older) == first
+        assert sa_claim(mut registry, older) == third
+        assert sa_claim(mut registry, older).is_none()
+    }
+}
+
+test "secondary agent released offers return only to the agent they name" {
+    let .Some(registry) = sa_registry(.Some("auxiliary-agent")) else { assert false; return }
+    let .Some(store) = sa_create(mut registry, "shared", "auxiliary-agent", "store") else { assert false; return }
+    let .Some(front) = sa_create(mut registry, "shared", "demo", "front") else { assert false; return }
+
+    assert sa_claim(mut registry, "auxiliary-agent") == .Some(store.clone())
+    assert registry.release_offer("shared", store)
+    assert sa_claim(mut registry, "demo") == .Some(front)
+    assert sa_claim(mut registry, "demo").is_none()
+    assert registry.claim_pending_job_except("shared", "auxiliary-agent", [store.clone()]).is_none()
+    assert sa_claim(mut registry, "auxiliary-agent") == .Some(store.clone())
+    assert registry.accept_job("shared", store)
+    assert !registry.release_offer("shared", store)
+    assert sa_claim(mut registry, "auxiliary-agent").is_none()
+}
+
+test "secondary agent workers on one tenant receive and answer only their own jobs" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let .Some(d) = nk_daemon([sa_tenant("shared", .Some("auxiliary-agent")), sa_tenant("solo", .None)]) else { assert false; return }
+        let clients: Vec<i32> = [
+            nk_attach_worker(mut d, "shared", "demo", "demo-worker"),
+            nk_attach_worker(mut d, "shared", "auxiliary-agent", "store-worker"),
+            nk_attach_worker(mut d, "shared", "intruder", "intruder-worker"),
+            nk_attach_worker(mut d, "shared", "", "unnamed-worker"),
+            nk_attach_worker(mut d, "solo", "auxiliary-agent", "solo-worker"),
+        ]
+        let t = nk_now_ms()
+        for room in ["store", "front"] {
+            assert d.host.rooms.create_room("shared", room, default_room_limits(), t)
+        }
+        let store = nk_create_dispatch(mut d, "shared", "store", "auxiliary-agent", "shopper", t)
+        let front = nk_create_dispatch(mut d, "shared", "front", "demo", "caller", t)
+
+        pump_webrtc_and_agents(mut d, t)
+        assert sa_offers(d, 0) == [front.clone()]
+        assert sa_offers(d, 1) == [store.clone()]
+        for idx in 2u64..5 { assert sa_offers(d, idx).is_empty() }
+
+        // Answers from any other worker change nothing.
+        for idx in [0u64, 2, 3, 4] {
+            nk_send_avail(mut d, idx, store, true, t)
+            nk_send_avail(mut d, idx, store, false, t)
+        }
+        assert nk_dispatch_state(d, "shared", "store", store) == .Some(.Pending)
+
+        nk_send_avail(mut d, 0, front, true, t)
+        nk_send_avail(mut d, 1, store, true, t)
+        let .Some(front_job) = policy_assignment(clients[0]) else { assert false; return }
+        let .Some(store_job) = policy_assignment(clients[1]) else { assert false; return }
+        assert front_job.job.id == front && front_job.job.agent_name == "demo"
+        assert store_job.job.id == store && store_job.job.agent_name == "auxiliary-agent"
+
+        nk_send_job_done(mut d, 0, store, t)
+        assert nk_dispatch_state(d, "shared", "store", store) == .Some(.Accepted)
+        nk_send_job_done(mut d, 1, store, t)
+        assert nk_dispatch_state(d, "shared", "store", store) == .Some(.Completed)
+        assert nk_dispatch_state(d, "shared", "front", front) == .Some(.Accepted)
+        nk_close(mut d, clients)
+    }
+}
+
+test "secondary agent offer that times out waits for its own agent" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let .Some(d) = nk_daemon([sa_tenant("shared", .Some("auxiliary-agent"))]) else { assert false; return }
+        let clients: Vec<i32> = [
+            nk_attach_worker(mut d, "shared", "auxiliary-agent", "silent"),
+            nk_attach_worker(mut d, "shared", "demo", "demo-worker"),
+        ]
+        let t = nk_now_ms()
+        assert d.host.rooms.create_room("shared", "store", default_room_limits(), t)
+        let store = nk_create_dispatch(mut d, "shared", "store", "auxiliary-agent", "shopper", t)
+        pump_webrtc_and_agents(mut d, t)
+        assert sa_offers(d, 0) == [store.clone()]
+
+        let late = t + offer_timeout_ms()
+        pump_webrtc_and_agents(mut d, late)
+        pump_webrtc_and_agents(mut d, late)
+        assert sa_offers(d, 0).is_empty() && sa_offers(d, 1).is_empty()
+        assert nk_dispatch_state(d, "shared", "store", store) == .Some(.Pending)
+
+        // Only another chance for the same agent, not a free demo worker, gets the job offered again.
+        d.conns[0].missed_offers = []
+        pump_webrtc_and_agents(mut d, late)
+        assert sa_offers(d, 0) == [store.clone()] && sa_offers(d, 1).is_empty()
+        nk_close(mut d, clients)
+    }
+}
+
+test "secondary agent worker cannot answer an old offer after registering another name" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        for answer in [true, false] {
+            let .Some(d) = nk_daemon([sa_tenant("shared", .Some("auxiliary-agent"))]) else { assert false; return }
+            let clients: Vec<i32> = [
+                nk_attach_worker(mut d, "shared", "demo", "renamed"),
+                nk_attach_worker(mut d, "shared", "demo", "standby"),
+            ]
+            let t = nk_now_ms()
+            assert d.host.rooms.create_room("shared", "front", default_room_limits(), t)
+            let front = nk_create_dispatch(mut d, "shared", "front", "demo", "caller", t)
+            pump_webrtc_and_agents(mut d, t)
+            assert sa_offers(d, 0) == [front.clone()]
+
+            sa_register(mut d, 0, "auxiliary-agent")
+            nk_send_avail(mut d, 0, front, answer, t)
+            assert d.conns[0].active_jobs.is_empty()
+            assert nk_dispatch_state(d, "shared", "front", front) == .Some(.Pending)
+            pump_webrtc_and_agents(mut d, t)
+            assert sa_offers(d, 0).is_empty() && sa_offers(d, 1) == [front.clone()]
+            nk_close(mut d, clients)
+        }
+    }
+}

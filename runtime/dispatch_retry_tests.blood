@@ -1,0 +1,54 @@
+namespace bloodkit_runtime
+
+test "session retries keep one accepted agent per tenant and room until drained" {
+    let tenants = TenantRegistry.new()
+    for id in ["a", "b"] {
+        assert tenants.register(TenantConfig {
+            tenant_id: id.clone(), api_key: "key-$id", api_secret: "test-only-$id",
+            agent_name: "guide", max_rooms: 3,
+        })
+    }
+    let rooms = RoomStore.new(tenants)
+    let jobs = DispatchRegistry.new(tenants)
+    let sessions = [("a", "one"), ("a", "two"), ("b", "one")]
+    for (tenant, room) in sessions {
+        let request = DispatchRequest {
+            tenant_id: tenant.clone(), room_name: room.clone(), agent_name: "guide",
+            metadata_json: r#"{"agentIdentity":"bot","participantIdentity":"guest"}"#,
+        }
+        let .Some(job) = provision_session_with_dispatch(mut rooms, mut jobs, request, 10) else {
+            assert false; return
+        }
+        let .Some(first) = jobs.claim_pending_job(tenant, "guide") else { assert false; return }
+        assert first.dispatch_id == job.dispatch_id
+        assert provision_session_with_dispatch(mut rooms, mut jobs, request, 11).is_none()
+        assert jobs.claim_pending_job(tenant, "guide").is_none()
+
+        assert jobs.release_offer(tenant, first.dispatch_id)
+        assert !jobs.accept_job(tenant, first.dispatch_id)
+        let .Some(retry) = jobs.claim_pending_job(tenant, "guide") else { assert false; return }
+        assert retry.dispatch_id == job.dispatch_id
+        assert jobs.accept_job(tenant, retry.dispatch_id)
+        assert !jobs.accept_job(tenant, first.dispatch_id)
+        assert !jobs.release_offer(tenant, first.dispatch_id)
+        assert provision_session_with_dispatch(mut rooms, mut jobs, request, 12).is_none()
+        assert jobs.claim_pending_job(tenant, "guide").is_none()
+    }
+
+    for (tenant, room) in sessions {
+        assert rooms.get_room(tenant, room).is_some()
+        let active = jobs.list_dispatches(tenant, room)
+        assert active.len() == 1
+        assert active[0].tenant_id == tenant && active[0].room_name == room
+        assert active[0].agent_identity == "bot" && active[0].state == .Accepted
+        let id = active[0].dispatch_id.clone()
+        assert jobs.complete_job(tenant, id)
+        assert !jobs.complete_job(tenant, id)
+        assert jobs.delete_dispatch(tenant, id)
+        assert rooms.delete_room(tenant, room)
+        assert !jobs.release_offer(tenant, id)
+        assert jobs.list_dispatches(tenant, room).is_empty()
+        assert jobs.claim_pending_job(tenant, "guide").is_none()
+        assert rooms.get_room(tenant, room).is_none()
+    }
+}
