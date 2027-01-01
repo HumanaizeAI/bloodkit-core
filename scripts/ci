@@ -15,6 +15,7 @@ PY
 python3 scripts/lint_native.py
 python3 scripts/tests/test_native_lint.py
 python3 scripts/tests/test_media_bench.py
+python3 scripts/tests/test_check_release.py
 python3 scripts/tests/test_ci_failures.py
 blood --version | grep -F 'blood 0.0.26 ('
 blood check
