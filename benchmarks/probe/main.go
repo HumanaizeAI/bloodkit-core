@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -24,6 +25,7 @@ import (
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
 	lksdk "github.com/livekit/server-sdk-go/v2"
+	"github.com/pion/interceptor"
 	"github.com/pion/stun/v3"
 	"github.com/pion/webrtc/v4"
 	"github.com/pion/webrtc/v4/pkg/media"
@@ -40,6 +42,7 @@ var opusSilence = []byte{0xf8, 0xff, 0xfe}
 
 type options struct {
 	url       string
+	tcpPort   int
 	red       bool
 	redEncode bool
 	samples   int
@@ -57,6 +60,7 @@ type report struct {
 	AudioPacketsReceived      uint64        `json:"audio_packets_received"`
 	AudioPacketsDuringSamples uint64        `json:"audio_packets_during_samples"`
 	AudioFrameDurationMS      float64       `json:"audio_frame_duration_ms"`
+	AudioPlayback             *playback     `json:"audio_playback,omitempty"`
 	DataRTT                   latencyReport `json:"data_rtt"`
 	Cancel                    cancelReport  `json:"cancel"`
 }
@@ -93,6 +97,7 @@ func main() {
 func run() error {
 	var opts options
 	flag.StringVar(&opts.url, "url", "", "required LiveKit endpoint: ws://127.0.0.1:<port>")
+	flag.IntVar(&opts.tcpPort, "expect-tcp-port", 0, "require ICE-TCP to this server port on all four connections (0 disables)")
 	flag.BoolVar(&opts.red, "red", false, "publish RFC 2198 RED and receive plain Opus")
 	flag.BoolVar(&opts.redEncode, "red-encode", false, "publish plain Opus and receive server-encoded RFC 2198 RED")
 	flag.IntVar(&opts.samples, "samples", 200, "number of measured reliable-data round trips")
@@ -136,7 +141,7 @@ func run() error {
 func benchmark(parent context.Context, opts options, key, secret string) (report, error) {
 	ctx, stop := context.WithCancelCause(parent)
 
-	var received atomic.Uint64
+	received := audioCapture{now: time.Now}
 	firstAudio := make(chan time.Time, 1)
 	publisherCB, subscriberCB := lksdk.NewRoomCallback(), lksdk.NewRoomCallback()
 	for _, callback := range []*lksdk.RoomCallback{publisherCB, subscriberCB} {
@@ -157,8 +162,9 @@ func benchmark(parent context.Context, opts options, key, secret string) (report
 		}
 	}
 
-	replies := receiveData(ctx, publisherCB, subscriberID, ackTopic)
-	requests := receiveData(ctx, subscriberCB, publisherID, requestTopic)
+	heldID := uint64(opts.warmup) + uint64(opts.samples) + 1
+	replies := receiveData(ctx, stop, publisherCB, subscriberID, ackTopic, heldID)
+	requests := receiveData(ctx, stop, subscriberCB, publisherID, requestTopic, heldID)
 	publisher := lksdk.NewRoom(publisherCB)
 	subscriber := lksdk.NewRoom(subscriberCB)
 	defer func() {
@@ -174,11 +180,11 @@ func benchmark(parent context.Context, opts options, key, secret string) (report
 		AudioFrameDurationMS: milliseconds(frameDuration),
 	}
 	var err error
-	result.PublisherJoinMS, err = join(ctx, publisher, opts, key, secret, name, publisherID)
+	result.PublisherJoinMS, err = join(ctx, publisher, opts, key, secret, name, publisherID, &received)
 	if err != nil {
 		return report{}, err
 	}
-	result.SubscriberJoinMS, err = join(ctx, subscriber, opts, key, secret, name, subscriberID)
+	result.SubscriberJoinMS, err = join(ctx, subscriber, opts, key, secret, name, subscriberID, nil)
 	if err != nil {
 		return report{}, err
 	}
@@ -216,11 +222,11 @@ func benchmark(parent context.Context, opts options, key, secret string) (report
 			return report{}, err
 		}
 	}
-	if err := checkSelectedICE(publisher, subscriber); err != nil {
+	if err := checkSelectedICE(opts.tcpPort, publisher, subscriber); err != nil {
 		return report{}, err
 	}
-	before := received.Load()
 	durations := make([]time.Duration, opts.samples)
+	received.begin()
 	for i := range durations {
 		id++
 		durations[i], err = roundTrip(ctx, publisher.LocalParticipant, replies, opts.timeout, id)
@@ -233,7 +239,7 @@ func benchmark(parent context.Context, opts options, key, secret string) (report
 			}
 		}
 	}
-	result.AudioPacketsDuringSamples = received.Load() - before
+	result.AudioPacketsDuringSamples, result.AudioPlayback = received.finish(opts.samples > 1)
 	slices.Sort(durations)
 	result.DataRTT = latencyReport{
 		Samples: opts.samples, WarmupSamples: opts.warmup, IntervalMS: milliseconds(opts.interval),
@@ -243,20 +249,25 @@ func benchmark(parent context.Context, opts options, key, secret string) (report
 	if err != nil {
 		return report{}, err
 	}
-	if err := checkSelectedICE(publisher, subscriber); err != nil {
+	if err := checkSelectedICE(opts.tcpPort, publisher, subscriber); err != nil {
 		return report{}, err
 	}
 	result.AudioPacketsReceived = received.Load()
 	return result, context.Cause(ctx)
 }
 
-func join(ctx context.Context, room *lksdk.Room, opts options, key, secret, name, identity string) (float64, error) {
+func join(ctx context.Context, room *lksdk.Room, opts options, key, secret, name, identity string, capture *audioCapture) (float64, error) {
 	ctx, cancel := context.WithTimeout(ctx, opts.timeout)
 	defer cancel()
 	connect := []lksdk.ConnectOption{
 		lksdk.WithConnectTimeout(opts.timeout),
 		lksdk.WithDisableTURN(),
 		lksdk.WithDisableRegionDiscovery(),
+	}
+	if capture != nil {
+		connect = append(connect,
+			lksdk.WithInterceptors([]interceptor.Factory{capture}),
+			lksdk.WithIncludeDefaultInterceptors(true))
 	}
 	if opts.red {
 		audio := []livekit.Codec{{Mime: webrtc.MimeTypeOpus}}
@@ -291,7 +302,100 @@ func join(ctx context.Context, room *lksdk.Room, opts options, key, secret, name
 	return milliseconds(elapsed), nil
 }
 
-func readAudio(ctx context.Context, stop context.CancelCauseFunc, track *webrtc.TrackRemote, expectRED bool, received *atomic.Uint64, first chan<- time.Time) {
+type playback struct {
+	TransitSamples int                `json:"transit_samples"`
+	TransitP50MS   float64            `json:"transit_p50_ms"`
+	TransitP95MS   float64            `json:"transit_p95_ms"`
+	TransitP99MS   float64            `json:"transit_p99_ms"`
+	WindowMS       float64            `json:"window_ms"`
+	SpanMS         float64            `json:"first_to_last_ms"`
+	MaxSilenceMS   float64            `json:"max_silence_ms"` // Includes both window edges.
+	Gaps           uint64             `json:"gaps"`
+	Over40MS       uint64             `json:"gaps_over_40_ms"`
+	MaxGapMS       float64            `json:"max_gap_ms"`
+	Percentiles    map[string]float64 `json:"gap_percentiles_ms,omitempty"`
+}
+
+const maxGaps = 1 << 16
+
+type audioCapture struct {
+	sent               map[frameID]time.Time
+	transit            []time.Duration
+	atomic.Uint64      // All validated packets, including startup and teardown.
+	now                func() time.Time
+	mu                 sync.Mutex
+	start, first, last time.Time
+	packets, over40    uint64
+	worst              time.Duration
+	gaps               []time.Duration
+}
+
+func (c *audioCapture) begin() {
+	c.mu.Lock()
+	c.start = c.now()
+	c.mu.Unlock()
+}
+
+func (c *audioCapture) record(at time.Time, id frameID) uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	// A warmup packet may still be undergoing validation when capture starts.
+	count := c.Add(1)
+	if c.start.IsZero() || at.Before(c.start) || at.Before(c.last) {
+		return count
+	}
+	if sent, ok := c.sent[id]; ok && !sent.IsZero() && !at.Before(sent) {
+		c.transit = append(c.transit, at.Sub(sent))
+		c.sent[id] = time.Time{}
+	}
+	if c.packets == 0 {
+		c.first = at
+	} else {
+		gap := at.Sub(c.last)
+		c.worst = max(c.worst, gap)
+		if gap > 40*time.Millisecond {
+			c.over40++
+		}
+		if len(c.gaps) < maxGaps {
+			c.gaps = append(c.gaps, gap)
+		}
+	}
+	c.packets++
+	c.last = at
+	return count
+}
+
+func (c *audioCapture) finish(steady bool) (uint64, *playback) {
+	c.mu.Lock()
+	start, end := c.start, c.now()
+	c.start = time.Time{} // Freeze this one-shot capture before sorting.
+	c.mu.Unlock()
+	if !steady || c.packets < 2 {
+		return c.packets, nil
+	}
+	p := &playback{
+		WindowMS: milliseconds(end.Sub(start)), SpanMS: milliseconds(c.last.Sub(c.first)),
+		MaxSilenceMS: milliseconds(max(c.first.Sub(start), c.worst, end.Sub(c.last))),
+		Gaps:         c.packets - 1, Over40MS: c.over40, MaxGapMS: milliseconds(c.worst),
+	}
+	p.TransitSamples = len(c.transit)
+	if uint64(p.TransitSamples) == c.packets {
+		slices.Sort(c.transit)
+		p.TransitP50MS = nearestRank(c.transit, 50)
+		p.TransitP95MS = nearestRank(c.transit, 95)
+		p.TransitP99MS = nearestRank(c.transit, 99)
+	}
+	// Never present a truncated prefix as whole-window percentiles.
+	if p.Gaps == uint64(len(c.gaps)) {
+		slices.Sort(c.gaps)
+		p.Percentiles = map[string]float64{
+			"p50": nearestRank(c.gaps, 50), "p95": nearestRank(c.gaps, 95), "p99": nearestRank(c.gaps, 99),
+		}
+	}
+	return c.packets, p
+}
+
+func readAudio(ctx context.Context, stop context.CancelCauseFunc, track *webrtc.TrackRemote, expectRED bool, received *audioCapture, first chan<- time.Time) {
 	var sawRedundant bool
 	for {
 		packet, _, err := track.ReadRTP()
@@ -315,7 +419,7 @@ func readAudio(ctx context.Context, stop context.CancelCauseFunc, track *webrtc.
 			if redundantBlocks > 0 {
 				sawRedundant = true
 			}
-			count := received.Add(1)
+			count := received.record(at, frameID{packet.Timestamp, packet.SequenceNumber})
 			if count == 1 {
 				first <- at
 			} else if count == 10 && !sawRedundant {
@@ -332,7 +436,7 @@ func readAudio(ctx context.Context, stop context.CancelCauseFunc, track *webrtc.
 			stop(errors.New("subscriber received an unexpected audio payload"))
 			return
 		}
-		if received.Add(1) == 1 {
+		if received.record(at, frameID{packet.Timestamp, packet.SequenceNumber}) == 1 {
 			first <- at
 		}
 	}
@@ -379,7 +483,7 @@ func checkICEConfig(pc *webrtc.PeerConnection) error {
 	return nil
 }
 
-func checkSelectedICE(rooms ...*lksdk.Room) error {
+func checkSelectedICE(tcpPort int, rooms ...*lksdk.Room) error {
 	for _, room := range rooms {
 		for _, pc := range []*webrtc.PeerConnection{
 			room.LocalParticipant.GetPublisherPeerConnection(),
@@ -389,16 +493,25 @@ func checkSelectedICE(rooms ...*lksdk.Room) error {
 				return err
 			}
 			pair, err := pc.SCTP().Transport().ICETransport().GetSelectedCandidatePair()
-			if err != nil || pair == nil {
+			if err != nil || pair == nil || pair.Local == nil || pair.Remote == nil {
 				return errors.New("missing selected RTC candidate pair")
 			}
 			remote, err := netip.ParseAddr(pair.Remote.Address)
 			if err != nil || remote.Unmap().String() != "127.0.0.1" {
 				return errors.New("RTC selected a non-loopback server candidate")
 			}
+			if !matchesTransport(pair, tcpPort) {
+				return fmt.Errorf("expected ICE-TCP to port %d, got %v/%v to port %d",
+					tcpPort, pair.Local.Protocol, pair.Remote.Protocol, pair.Remote.Port)
+			}
 		}
 	}
 	return nil
+}
+
+func matchesTransport(pair *webrtc.ICECandidatePair, tcpPort int) bool {
+	return tcpPort == 0 || (pair.Local.Protocol == webrtc.ICEProtocolTCP &&
+		pair.Remote.Protocol == webrtc.ICEProtocolTCP && int(pair.Remote.Port) == tcpPort)
 }
 
 func waitFor[T any](ctx context.Context, timeout time.Duration, input <-chan T, phase string) (T, error) {

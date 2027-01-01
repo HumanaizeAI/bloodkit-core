@@ -10,10 +10,12 @@ from benchmarks.media import bench
 
 class MediaTests(unittest.TestCase):
     def setUp(self):
-        for name in ("control", "time", "subprocess.Popen", "tempfile.TemporaryDirectory", "run_probe"):
+        for name in ("control", "time", "socket", "subprocess.Popen", "tempfile.TemporaryDirectory", "run_probe"):
             self.enterContext(patch(f"{bench.__name__}.{name}"))
         bench.tempfile.TemporaryDirectory.return_value.__enter__.return_value = "scratch"
         bench.subprocess.Popen.return_value.poll.return_value = None
+        bench.control.HOST = "127.0.0.1"
+        bench.socket.socket.return_value.__enter__.return_value.getsockname.return_value = ("127.0.0.1", 7000)
         bench.time.monotonic.side_effect = iter(range(100))
 
     def run_trial(self, total=320, during=295, workload="voice", code=0, raw=None, **changes):
@@ -24,6 +26,13 @@ class MediaTests(unittest.TestCase):
                       data_rtt=dict(samples=samples, warmup_samples=warmup, interval_ms=interval,
                                     p50_ms=1, p95_ms=2),
                       cancel=dict(ack_rtt_ms=1, stale_acks_ignored=1))
+        if workload != "startup":
+            report["audio_playback"] = dict(
+                gaps=during-1, gaps_over_40_ms=0, max_silence_ms=21.1,
+                transit_samples=during, transit_p50_ms=0.2, transit_p95_ms=0.4,
+                transit_p99_ms=0.6, gap_percentiles_ms={"p95": 20.5},
+            )
+            report["audio_playback"].update(changes.pop("playback", {}))
         report["data_rtt"].update(changes.pop("rtt", {}))
         report.update(changes)
         stdout = json.dumps(report).encode() if raw is None else raw
@@ -31,11 +40,35 @@ class MediaTests(unittest.TestCase):
         bench.run_probe.return_value = code, stdout, "/private/probe log", rows, 1
         return bench.trial("server", "native", "probe", workload, False, Mock(return_value=(0, 1)))
 
+    def test_tcp_port_is_explicit_and_only_given_to_the_server(self):
+        self.run_trial()
+        bench.control.free_port.return_value = 7001
+        row = bench.trial("server", "native", "probe", "voice", False,
+                          Mock(return_value=(0, 1)), tcp_only=True)
+        self.assertTrue(row["valid"])
+        server = bench.subprocess.Popen.call_args.kwargs["env"]
+        probe, env, *_ = bench.run_probe.call_args.args
+        self.assertEqual(server["BLOODKIT_TCP_LISTEN_PORT"], "7001")
+        self.assertNotIn("BLOODKIT_TCP_LISTEN_PORT", env)
+        self.assertEqual(probe[probe.index("--expect-tcp-port") + 1], "7001")
+
     def test_voice(self):
         self.assertTrue(self.run_trial(256, 236)["valid"])
         for counts in [(1, 0), (320, 0), (320, 1), (320, 235), (255, 236), (300, 301)]:
             with self.subTest(counts=counts):
                 self.assertFalse(self.run_trial(*counts)["valid"])
+
+    def test_media_transit_requires_matching_frames(self):
+        row = self.run_trial()
+        self.assertEqual(row["audio_transit_p95_ms"], 0.4)
+        self.assertEqual(row["join_and_publish_ms"], 33)
+        for changes in (dict(audio_playback=None), dict(playback={"transit_samples": 2}),
+                        dict(playback={"transit_p99_ms": 0.1}), dict(playback={"gaps": -1}),
+                        dict(playback={"max_silence_ms": float("nan")}),
+                        dict(playback={"gaps_over_40_ms": 500}),
+                        dict(playback={"transit_p50_ms": True})):
+            with self.subTest(changes=changes):
+                self.assertFalse(self.run_trial(**changes)["valid"])
 
     def test_short_intervals(self):
         self.assertTrue(self.run_trial(1, 0, "startup")["valid"])
