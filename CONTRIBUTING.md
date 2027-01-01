@@ -5,10 +5,15 @@ Start with the [native setup](runtime/README.md). For Blood syntax and the curre
 ```sh
 python3 scripts/update_pstack.py fetch --dest .pstack/plugin
 scripts/ci-linux-runtime.sh
-(cd benchmarks/probe && go test -mod=readonly ./... && go mod verify)
+(cd benchmarks/probe && go test -mod=readonly ./... && ./go-tcp.sh test -mod=readonly ./... && go mod verify)
 ```
 
 Use the pinned PStack playbook in [AGENTS.md](AGENTS.md). Add a failing test that demonstrates the issue before fixing it. Prefer injected time, synthetic packets and loopback connections. Add a narrowly scoped lint rule and a failing mutation example when a recurring mistake is mechanically recognizable.
+
+BK019–BK021 guard encoded message size, lazy SCTP initialization and negotiated RTP
+payload types. BK022 checks for both TCP wakeups. BK023–BK025 protect DTLS route
+readiness, datagram boundaries and ICE role selection. The transport tests exercise
+the packet paths independently of these source checks.
 
 The test runner records failing Blood test names. Commit the updated `scripts/regression-tests.json` with the fix so later changes cannot silently remove coverage. Never copy raw logs or credentials into the test index.
 
