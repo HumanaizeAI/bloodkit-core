@@ -243,7 +243,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--livekit", type=Path, default=dist / "livekit-server")
     parser.add_argument("--native", type=Path, default=ROOT / "dist/bloodkit-host")
-    parser.add_argument("--probe", type=Path, default=dist / "probe")
+    parser.add_argument("--probe", type=Path, help="default: dist/probe, or dist/probe-tcp with --tcp-only")
     parser.add_argument("--workload", choices=WORKLOADS, default="voice")
     parser.add_argument("--tcp-only", action="store_true", help="require shared ICE-TCP on both servers")
     parser.add_argument("--red", action="store_true", help="publish RED, receive Opus")
@@ -256,6 +256,7 @@ def main():
         help="attempts per server, failures included",
     )
     args = parser.parse_args()
+    args.probe = args.probe or dist / ("probe-tcp" if args.tcp_only else "probe")
     if platform.system() != "Darwin" or not os.access(control.SANDBOX, os.X_OK):
         parser.error("macOS and sandbox-exec are required for loopback isolation")
     binaries = {

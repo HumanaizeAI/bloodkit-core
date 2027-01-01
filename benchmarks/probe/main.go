@@ -40,6 +40,9 @@ const (
 
 var opusSilence = []byte{0xf8, 0xff, 0xfe}
 
+// Set by go-tcp.sh, which also enables TCP candidates in the SDK.
+var iceTCP string
+
 type options struct {
 	url       string
 	tcpPort   int
@@ -97,7 +100,7 @@ func main() {
 func run() error {
 	var opts options
 	flag.StringVar(&opts.url, "url", "", "required LiveKit endpoint: ws://127.0.0.1:<port>")
-	flag.IntVar(&opts.tcpPort, "expect-tcp-port", 0, "require ICE-TCP to this server port on all four connections (0 disables)")
+	flag.IntVar(&opts.tcpPort, "expect-tcp-port", 0, "require ICE-TCP to this server port on all four connections (0 for UDP probe)")
 	flag.BoolVar(&opts.red, "red", false, "publish RFC 2198 RED and receive plain Opus")
 	flag.BoolVar(&opts.redEncode, "red-encode", false, "publish plain Opus and receive server-encoded RFC 2198 RED")
 	flag.IntVar(&opts.samples, "samples", 200, "number of measured reliable-data round trips")
@@ -108,6 +111,12 @@ func run() error {
 
 	if flag.NArg() != 0 || !validURL(opts.url) {
 		return errors.New("provide --url ws://127.0.0.1:<port> with no additional arguments")
+	}
+	if iceTCP != "" && (opts.tcpPort < 1 || opts.tcpPort > 65535) {
+		return errors.New("TCP probe requires --expect-tcp-port between 1 and 65535")
+	}
+	if opts.tcpPort != 0 && iceTCP == "" {
+		return errors.New("--expect-tcp-port needs a probe built with ./go-tcp.sh")
 	}
 	if opts.red && opts.redEncode {
 		return errors.New("--red and --red-encode are mutually exclusive")

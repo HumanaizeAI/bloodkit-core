@@ -19,9 +19,11 @@ LK="$(command -v livekit-server)"
 python3 benchmarks/control/bench.py --livekit "$LK" --cycles 100 --trials 5 > dist/control.json
 python3 benchmarks/media/bench.py --livekit "$LK" --workload voice --trials 7 > dist/voice.json
 python3 benchmarks/media/bench.py --livekit "$LK" --workload startup --red --trials 3 > dist/red.json
+(cd benchmarks/probe && ./go-tcp.sh test ./... && ./go-tcp.sh build -trimpath -o ../../dist/probe-tcp .)
+python3 benchmarks/media/bench.py --livekit "$LK" --tcp-only --workload voice --trials 7 > dist/tcp.json
 ```
 
-These scripts start fresh processes with temporary credentials and restrict the server and media client to loopback. A failed trial makes the command exit unsuccessfully. Raw output may include local paths and diagnostic text. The published JSON retains numeric measurements, counts and hashes only. The Go probe is a separate client and is never linked into the server.
+These scripts start fresh processes with temporary credentials and restrict the server and media client to loopback. A failed trial makes the command exit unsuccessfully. Raw output may include local paths and diagnostic text. The published JSON retains numeric measurements, counts and hashes only. The Go probe is a separate client and is never linked into the server. `--tcp-only` needs its own probe build because the SDK does not expose ICE-TCP. `go-tcp.sh` enables it in a temporary SDK copy. Both servers use the same probe. It checks all four connections against the expected loopback TCP port.
 
 ## Voice and reliable data
 
