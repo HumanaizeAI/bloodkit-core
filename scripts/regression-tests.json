@@ -1,3 +1,9 @@
 [
-  "bloodkit_runtime.data overflow: adding sender fields can put a chat over the channel limit"
+  "bloodkit_runtime.data overflow: adding sender fields can put a chat over the channel limit",
+  "bloodkit_runtime.native inbox: audio eviction is local and both visitors keep their own packets",
+  "bloodkit_runtime.native inbox: audio overflow keeps the newest frames and the session",
+  "bloodkit_runtime.native inbox: microphone Opus and RED arrive as Opus, with a lost packet recovered",
+  "bloodkit_runtime.native inbox: nothing from an ended session is delivered, whoever comes next",
+  "bloodkit_runtime.native inbox: only the job's visitor is heard, not other members, rooms or tenants",
+  "bloodkit_runtime.policy RTP is forwarded only from publishers to subscribers"
 ]

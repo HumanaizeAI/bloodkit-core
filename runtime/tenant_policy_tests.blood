@@ -813,6 +813,9 @@ priv fn policy_mem_pair(mut d: BloodKitDaemon, idx: u64, publisher: bool) -> Opt
     if publisher {
         if d.conns[idx].pub_rtc is .Some(old) { old.close() }
         d.conns[idx].pub_rtc = .Some(server)
+        // Memory transports skip SDP. Bind the codecs offered by these fixtures.
+        d.conns[idx].pub_opus_pt = opus_payload_type()
+        d.conns[idx].pub_red_pt = red_payload_type()
     } else {
         if d.conns[idx].sub_rtc is .Some(old) { old.close() }
         d.conns[idx].sub_rtc = .Some(server)
