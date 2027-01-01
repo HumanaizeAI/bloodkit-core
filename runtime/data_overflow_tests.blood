@@ -147,3 +147,58 @@ test "data overflow: a sender that outruns the host keeps its delivered messages
         ks_close(mut d, [visitor_fd, agent_fd])
     }
 }
+
+priv fn do_expect_batch(d: BloodKitDaemon, to: u64, peer: WebRtcSession, from: u64, first: u64, count: u64) needs { NativeWebRtc } {
+    let got = nd_read_data(d, to, peer)
+    assert got.len() == count
+    assert d.conns[to].pending_dc_out.is_empty() && !d.conns[to].closed
+    let sender = d.conns[from].identity.clone()
+    for i in 0..count {
+        let n = first + i
+        assert got[i].1 && got[i].0.kind == 0u32
+        assert got[i].0.participant_identity == sender
+        assert got[i].0.participant_sid == d.conns[from].participant_sid
+        assert got[i].0.sequence == n.to_u32()
+        let .Some(user) = got[i].0.user else { assert false; return }
+        assert user.topic == "lk.chat" && user.payload == std.bytes.of_str("${sender}/$n")
+    }
+}
+
+test "reliable data: each active publisher gets 64 messages per pump and keeps its own order" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let .Some(d) = rr_test_daemon() else { assert false; return }
+        let alice_fd = ks_join(mut d, "alice", "call", false)
+        let bob_fd = ks_join(mut d, "bob", "call", false)
+        let .Some(alice_pub) = ks_connect_publisher(mut d, 0) else { assert false; return }
+        let .Some(bob_pub) = ks_connect_publisher(mut d, 1) else { assert false; return }
+        let .Some(alice_sub) = nd_connect(mut d, 0) else { assert false; return }
+        let .Some(bob_sub) = nd_connect(mut d, 1) else { assert false; return }
+
+        // Shuttle both streams into the host before it drains either publisher.
+        for n in 1u64..71 {
+            ni_send(d, 0, alice_pub, LkDataPacket { sequence: n.to_u32(), user: .Some(ni_user("lk.chat", "alice/$n")) }, true)
+            if n <= 67 {
+                ni_send(d, 1, bob_pub, LkDataPacket { sequence: n.to_u32(), user: .Some(ni_user("lk.chat", "bob/$n")) }, true)
+            }
+        }
+        let .Some(a) = d.conns[0].pub_rtc else { assert false; return }
+        let .Some(b) = d.conns[1].pub_rtc else { assert false; return }
+        assert a.stats().dc_received == 70 && b.stats().dc_received == 67
+
+        pump_webrtc_and_agents(mut d, ks_now_ms())
+        do_expect_batch(d, 1, bob_sub, 0, 1, 64)
+        do_expect_batch(d, 0, alice_sub, 1, 1, 64)
+        pump_webrtc_and_agents(mut d, ks_now_ms() + 1)
+        do_expect_batch(d, 1, bob_sub, 0, 65, 6)
+        do_expect_batch(d, 0, alice_sub, 1, 65, 3)
+        pump_webrtc_and_agents(mut d, ks_now_ms() + 2)
+        assert nd_read_data(d, 1, bob_sub).is_empty()
+        assert nd_read_data(d, 0, alice_sub).is_empty()
+
+        alice_pub.close()
+        bob_pub.close()
+        alice_sub.close()
+        bob_sub.close()
+        ks_close(mut d, [alice_fd, bob_fd])
+    }
+}
