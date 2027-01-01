@@ -827,6 +827,7 @@ static int usrsctp_recv_cb(struct socket *sock, union sctp_sockstore addr, void 
     uint32_t ppid = ntohl(rcv.rcv_ppid);
     uint16_t sid = rcv.rcv_sid;
     const uint8_t *bytes = (const uint8_t *)data;
+    // OPEN binds the channel. An ACK only confirms it, since an unused SID can also be zero.
     if (s->lossy_open && sid == s->lossy_sid) s->lossy_answered = 1;
 
     if (ppid == BK_PPID_DCEP) {
@@ -852,9 +853,6 @@ static int usrsctp_recv_cb(struct socket *sock, union sctp_sockstore addr, void 
             s->sctp_connected = 1;
             sctp_send_raw_locked(s, sid, BK_PPID_DCEP, 0, 0, &ack, 1);
             flush_pending_dcs_locked(s);
-        } else if (datalen >= 1 && bytes[0] == BK_DCEP_ACK) {
-            if (sid == s->reliable_sid) s->reliable_open = 1;
-            if (sid == s->lossy_sid) s->lossy_open = 1;
         }
     } else if (ppid == BK_PPID_BINARY || ppid == BK_PPID_STRING) {
         uint8_t is_rel = (s->reliable_open && sid == s->reliable_sid) ? 1 : 0;
