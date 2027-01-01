@@ -1130,18 +1130,11 @@ pub fn BloodKitDaemon.release_native_demo_job(mut d: BloodKitDaemon, dispatch_id
     true
 }
 
-priv fn dispatch_exists(dispatches: DispatchRegistry, tenant_id: str, room_name: str, dispatch_id: str) -> bool {
-    for job in dispatches.list_dispatches(tenant_id, room_name) {
-        if job.dispatch_id == dispatch_id { return true }
-    }
-    false
-}
-
 priv fn pump_native_demo_jobs(mut d: BloodKitDaemon, now_ms: u64) needs { NativeNet } {
     let stale: Vec<str> = []
     for active in d.native_demo_jobs {
         if d.host.rooms.get_room(active.job.tenant_id, active.job.room_name).is_none()
-            || !dispatch_exists(d.host.dispatches, active.job.tenant_id, active.job.room_name, active.job.dispatch_id) {
+            || !d.host.dispatches.has_dispatch_in_room(active.job.tenant_id, active.job.room_name, active.job.dispatch_id) {
             stale.push(active.job.dispatch_id.clone())
         }
     }

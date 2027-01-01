@@ -269,6 +269,22 @@ test "session invalid dispatch metadata rolls back only a newly created room" {
     assert jobs.list_dispatches("a", "one").len() == 1
 }
 
+test "dispatch lookup matches the exact tenant, room and id even with a waiting replacement" {
+    let jobs = DispatchRegistry.new(customers())
+    let meta = r#"{"agentIdentity":"bot","participantIdentity":"user"}"#
+    let .Some(first) = jobs.create_dispatch(dispatch_request("a", meta), 1) else { assert false; return }
+    assert jobs.claim_pending_job("a", "guide").is_some()
+    assert jobs.accept_job("a", first.dispatch_id)
+    let .Some(next) = jobs.create_dispatch(dispatch_request("a", meta), 2) else { assert false; return }
+
+    assert jobs.has_dispatch_in_room("a", "one", first.dispatch_id)
+    assert !jobs.has_dispatch_in_room("a", "two", first.dispatch_id)
+    assert !jobs.has_dispatch_in_room("b", "one", first.dispatch_id)
+    assert jobs.delete_dispatch("a", first.dispatch_id)
+    assert !jobs.has_dispatch_in_room("a", "one", first.dispatch_id)
+    assert jobs.has_dispatch_in_room("a", "one", next.dispatch_id)
+}
+
 test "session dispatch claims are exclusive and transitions are tenant-scoped" {
     let jobs = DispatchRegistry.new(customers())
     let meta = r#"{"agentIdentity":"bot","participantIdentity":"user"}"#
