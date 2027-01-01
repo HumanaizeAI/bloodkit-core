@@ -49,7 +49,7 @@ uint16_t bk_webrtc_enable_ice_tcp(uint64_t handle,
 int32_t bk_webrtc_enable_sctp(uint64_t handle, uint16_t local_port, uint16_t remote_port);
 
 // Borrow a poll-only descriptor for the publisher until destroy, or -1 on failure.
-// POLLIN means recv_dc has messages. Only recv_dc may consume the notification.
+// POLLIN means data or a media burst arrived. Service the transport, never read the fd.
 int32_t bk_webrtc_dc_poll_fd(uint64_t handle);
 
 // Open a WebRTC DataChannel via DCEP (RFC 8832) once SCTP is connected (or queues until connected).

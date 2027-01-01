@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+#include <openssl/ssl.h>
 #include <usrsctp.h>
 
 typedef int (*output_fn)(void *, void *, size_t, uint8_t, uint8_t);
@@ -22,10 +23,18 @@ static ssize_t test_sendv(struct socket *sock, const void *data, size_t len,
                           unsigned int type, int flags);
 static void test_conninput(void *addr, const void *data, size_t len, uint8_t ecn);
 
+static int ssl_reads;
+static int counted_read(SSL *ssl, void *buf, int len) {
+    ssl_reads++;
+    return SSL_read(ssl, buf, len);
+}
+
+#define SSL_read counted_read
 #define usrsctp_init test_init
 #define usrsctp_sendv test_sendv
 #define usrsctp_conninput test_conninput
 #include "../../runtime/c/bk_webrtc.c"
+#undef SSL_read
 #undef usrsctp_init
 #undef usrsctp_sendv
 #undef usrsctp_conninput
@@ -204,8 +213,16 @@ int main(void) {
     settle(a, b);
     assert((bk_webrtc_dc_state(a) & 3) == 3 && (bk_webrtc_dc_state(b) & 3) == 3);
 
+    // Repeat the host's poll/step pair with no new DTLS input.
+    assert(bk_webrtc_poll_transport(b));
+    ssl_reads = 0;
+    assert(bk_webrtc_dtls_step(b) == 2);
+    assert(bk_webrtc_poll_transport(b) && bk_webrtc_dtls_step(b) == 2);
+    assert(ssl_reads == 0);
+
     // A packet made by a timer alone leaves on the next host poll.
     owe_sack(a, b);
+    assert(ssl_reads > 0);
     usrsctp_handle_timers(300);
     assert(bk_webrtc_poll_transport(b));
     assert(move_packets(b, a));

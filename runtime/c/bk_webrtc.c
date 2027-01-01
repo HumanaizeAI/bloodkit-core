@@ -13,6 +13,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -136,6 +137,7 @@ typedef struct bk_webrtc_session {
     uint8_t is_client;
     uint8_t use_ice;
     uint8_t dtls_ready;
+    uint8_t dtls_read_blocked;
     uint8_t fp_verified;
     uint8_t has_remote_fp;
     uint8_t remote_fp[32];
@@ -715,6 +717,7 @@ static void flush_sctp_out_locked(bk_webrtc_session *s) {
     while (pkt) {
         bk_sctp_pkt *next = pkt->next;
         if (s->in_use && s->dtls_ready && s->ssl) {
+            s->dtls_read_blocked = 0;
             SSL_write(s->ssl, pkt->data, (int)pkt->len);
             flush_dtls_wbio_locked(s);
         }
@@ -1111,10 +1114,18 @@ static int setup_srtp_from_dtls_locked(bk_webrtc_session *s) {
 
 static void drain_dtls_appdata_locked(bk_webrtc_session *s) {
     if (!s->dtls_ready || !s->ssl) return;
+    // A drained memory BIO with no DTLS timer needs new input or an SSL_write.
+    // Still flush output below, including packets queued by SCTP timers.
     uint8_t app_buf[BK_MAX_PKT];
-    for (;;) {
+    while (!s->dtls_read_blocked) {
         int n = SSL_read(s->ssl, app_buf, sizeof(app_buf));
-        if (n <= 0) break;
+        if (n <= 0) {
+            struct timeval timeout;
+            s->dtls_read_blocked = SSL_get_error(s->ssl, n) == SSL_ERROR_WANT_READ &&
+                SSL_is_init_finished(s->ssl) && !SSL_has_pending(s->ssl) &&
+                !BIO_ctrl_pending(s->rbio) && !DTLSv1_get_timeout(s->ssl, &timeout);
+            break;
+        }
         if (s->sctp_enabled) {
             if (!s->sctp_started) {
                 start_sctp_locked(s);
@@ -1159,6 +1170,7 @@ static int handle_datagram_locked(bk_webrtc_session *s, const uint8_t *data, siz
     // 128..191 -> RTP / RTCP
     if (first >= 20 && first <= 63) {
         if (BIO_write(s->rbio, data, (int)len) <= 0) return 0;
+        s->dtls_read_blocked = 0;
         if (s->dtls_ready) {
             drain_dtls_appdata_locked(s);
             return 1;

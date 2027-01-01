@@ -2691,7 +2691,7 @@ pub fn BloodKitDaemon.step_with_replies(mut d: BloodKitDaemon, poll_timeout_ms: 
         fds.push(s.fd)
         interest.push(NET_WRITE)
     }
-    // Append wakeups last to preserve client and draining indexes. The transport
+    // Append data and media wakeups last to preserve client and draining indexes. The transport
     // pump still visits every publisher on timeout, including any that do not fit.
     for c in d.conns {
         if fds.len() >= MAX_POLL_FDS { break }
