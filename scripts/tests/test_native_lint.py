@@ -23,6 +23,9 @@ class NativeLintTests(unittest.TestCase):
 
     def test_original_failures(self):
         cases = [
+            ('BK019', 'data.len() > MAX_DATA_MESSAGE { return !reliable }', 'false { return false }'),
+            ('BK020', 'pthread_once(&g_sctp_once, bk_sctp_init);', ''),
+            ('BK021', 'parse_negotiated_rtp(', 'parse_rtp_with_ext_id('),
             ('BK001', '!c.proto_mode || ', ''),
             ('BK002', '!room.participants.contains(c.identity) || ', ''),
             ('BK003', 'published_tracks.is_empty()', 'closed'),

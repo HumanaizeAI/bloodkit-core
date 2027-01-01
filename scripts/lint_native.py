@@ -54,6 +54,18 @@ def lint(sources):
             or 'constMAX_DATA_MESSAGE:u64=16_384' not in ''.join(clean[DELIVERY].split())):
         yield SDP, 1, 'BK014', 'Match both SDP message limits to the native data queue'
 
+    line, deliver = function(clean[HOST], 'deliver_data')
+    if 'ifdata.len()>MAX_DATA_MESSAGE{return!reliable}' not in deliver.partition('queue.push(')[0]:
+        yield HOST, line, 'BK019', 'Reject oversized encoded data before it can block every subsequent send'
+
+    enable = clean[WEBRTC].partition('int32_t bk_webrtc_enable_sctp(')[2].partition('\n}')[0]
+    if 'pthread_once(&g_sctp_once,bk_sctp_init);' not in ''.join(enable.split()).partition('s->sctp_enabled=1;')[0]:
+        yield WEBRTC, 1, 'BK020', 'Initialize SCTP once before exposing an enabled channel'
+
+    line, pump = function(clean[HOST], 'pump_webrtc_and_agents')
+    if 'parse_negotiated_rtp(' not in pump.partition('observe_rtp(')[0]:
+        yield HOST, line, 'BK021', 'Match incoming RTP against negotiated payload types before tracking packets'
+
     for fn in ('flush_tcp_locked', 'send_wire_locked'):
         body = clean[WEBRTC].partition('static int ' + fn + '(')[2].partition('\n}')[0]
         if not body or re.search(r'\b(poll|write_all_fd)\s*\(', body):
