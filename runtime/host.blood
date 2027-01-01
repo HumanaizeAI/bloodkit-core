@@ -1499,7 +1499,7 @@ priv fn init_rtc_proto_session(mut d: BloodKitDaemon, idx: u64, now_ms: u64) nee
     if webrtc_create_ice(false, d.host.node_ip, "", 0u16) is .Some(ps) {
         let _ = ps.enable_sctp(5000u16, 5000u16)
         let tcp_p = ps.enable_ice_tcp(d.host.node_ip, 0u16)
-        d.conns[idx].pub_rtc = .Some(ps)
+        d.conns[idx].pub_rtc = .Some(ps.with_dc_wakeup())
         d.conns[idx].pub_tcp_port = tcp_p
         d.host.webrtc_sessions_active += 1
     }
@@ -2687,6 +2687,17 @@ pub fn BloodKitDaemon.step_with_replies(mut d: BloodKitDaemon, poll_timeout_ms: 
     for s in d.draining {
         fds.push(s.fd)
         interest.push(NET_WRITE)
+    }
+    // Append wakeups last to preserve client and draining indexes. The transport
+    // pump still visits every publisher on timeout, including any that do not fit.
+    for c in d.conns {
+        if fds.len() >= MAX_POLL_FDS { break }
+        if !c.closed && c.phase == .RtcWs && c.pub_rtc is .Some(ps) {
+            if ps.dc_poll_fd >= 0 {
+                fds.push(ps.dc_poll_fd)
+                interest.push(NET_READ)
+            }
+        }
     }
     let ready: Vec<u8> = Vec.filled(fds.len(), 0u8)
     let _ = NativeNet.poll_fds(fds.view_of(), interest.view_of(), if replies.is_empty() { poll_timeout_ms } else { 0 }, mut ready.view_of_mut())

@@ -203,6 +203,8 @@ static void finish(pthread_t thread) { assert(!pthread_join(thread, NULL)); }
 // Two callbacks have found the session when it is destroyed.
 static void destroy_before_callbacks_lock(void) {
     uint64_t id = create(0), other = create(0);
+    int wake = bk_webrtc_dc_poll_fd(id);
+    assert(wake >= 0);
     watch(lookup_session(id));
     pthread_t first = start(receive_parked, &id);
     pthread_t second = start(receive_parked, &id);
@@ -215,6 +217,7 @@ static void destroy_before_callbacks_lock(void) {
 
     bk_webrtc_destroy(id);
     assert(!lookup_session(id));
+    assert(fcntl(wake, F_GETFD) == -1 && errno == EBADF);
     give_ticket();
     give_ticket();
     finish(first);

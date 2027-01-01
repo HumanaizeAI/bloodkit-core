@@ -64,6 +64,7 @@ typedef struct bk_dc_slot {
 
 typedef struct bk_dc_queue {
     bk_dc_slot *slots;
+    int wake[2]; // Publisher only. Both ends live under the session lock.
     uint32_t head;
     uint32_t tail;
     uint32_t count;
@@ -300,6 +301,13 @@ static int dc_queue_evict_lossy(bk_dc_queue *q) {
     return 1;
 }
 
+// Keep one byte readable until the last message leaves, even across pump budgets.
+// Both operations are nonblocking. The normal transport timeout remains the fallback.
+static void dc_notify(bk_dc_queue *q) {
+    if (q->wake[1] < 0) return;
+    while (write(q->wake[1], "x", 1) < 0 && errno == EINTR) {}
+}
+
 static int dc_queue_push(bk_dc_queue *q, uint8_t reliable, const uint8_t *data, size_t len) {
     if (len == 0 || len > BK_DC_MAX_MSG || q->lost) return 0;
     if (!q->slots) {
@@ -315,6 +323,7 @@ static int dc_queue_push(bk_dc_queue *q, uint8_t reliable, const uint8_t *data, 
     memcpy(s->data, data, len);
     q->tail = (q->tail + 1) % BK_DC_QUEUE_CAP;
     q->count++;
+    if (q->count == 1) dc_notify(q);
     return 1;
 }
 
@@ -327,6 +336,10 @@ static int32_t dc_queue_pop(bk_dc_queue *q, uint8_t *out, size_t out_len, uint8_
     int32_t n = (int32_t)s->len;
     q->head = (q->head + 1) % BK_DC_QUEUE_CAP;
     q->count--;
+    if (!q->count && q->wake[0] >= 0) {
+        char token;
+        while (read(q->wake[0], &token, 1) < 0 && errno == EINTR) {}
+    }
     return n;
 }
 
@@ -1207,6 +1220,7 @@ uint64_t bk_webrtc_create(uint8_t is_client, uint8_t use_ice,
     pthread_mutex_init(&s->mu, &attr);
     pthread_mutexattr_destroy(&attr);
 
+    s->inbound_dc.wake[0] = s->inbound_dc.wake[1] = -1;
     s->is_client = is_client ? 1 : 0;
     s->use_ice = use_ice ? 1 : 0;
     s->tcp.fd = -1;
@@ -1578,6 +1592,28 @@ int32_t bk_webrtc_enable_sctp(uint64_t handle, uint16_t local_port, uint16_t rem
     return 1;
 }
 
+int32_t bk_webrtc_dc_poll_fd(uint64_t handle) {
+    bk_webrtc_session *s = acquire_session(handle);
+    if (!s) return -1;
+    pthread_mutex_lock(&s->mu);
+    bk_dc_queue *q = &s->inbound_dc;
+    int pair[2];
+    if (s->in_use && q->wake[0] < 0 && socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0) {
+        if (set_fd_nonblock(pair[0]) && set_fd_nonblock(pair[1])) {
+            q->wake[0] = pair[0];
+            q->wake[1] = pair[1];
+            if (q->count) dc_notify(q);
+        } else {
+            close(pair[0]);
+            close(pair[1]);
+        }
+    }
+    int fd = s->in_use ? q->wake[0] : -1;
+    pthread_mutex_unlock(&s->mu);
+    release_session(s);
+    return fd;
+}
+
 int32_t bk_webrtc_open_datachannel(uint64_t handle,
                                    const uint8_t *label_ptr, size_t label_len,
                                    uint8_t reliable) {
@@ -1716,6 +1752,10 @@ void bk_webrtc_destroy(uint64_t handle) {
         s->ssl_ctx = NULL;
     }
     flush_sctp_out_locked(s); // only frees: in_use is 0
+    if (s->inbound_dc.wake[0] >= 0) {
+        close(s->inbound_dc.wake[0]);
+        close(s->inbound_dc.wake[1]);
+    }
     free(s->inbound_dc.slots);
     s->inbound_dc.slots = NULL;
     pthread_mutex_unlock(&s->mu);
