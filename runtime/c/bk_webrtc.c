@@ -131,7 +131,7 @@ static bk_tcp_listener *g_shared_listener;
 typedef struct bk_webrtc_session {
     uint64_t handle;
     pthread_mutex_t mu;
-    uint32_t refs; // guarded by g_table_mu: one for the table, one per SCTP receive callback
+    uint32_t refs; // guarded by g_table_mu: one for the table, one per acquire_session
     int in_use;
     uint8_t is_client;
     uint8_t use_ice;
@@ -200,8 +200,8 @@ typedef struct bk_webrtc_session {
 } bk_webrtc_session;
 
 static pthread_once_t g_init_once = PTHREAD_ONCE_INIT;
+static pthread_once_t g_sctp_once = PTHREAD_ONCE_INIT;
 static int g_srtp_ok = 0;
-static int g_usrsctp_ok = 0;
 // Lock order is session, then libusrsctp's own locks, then the table. Never call
 // out or take another lock under the table lock.
 static pthread_mutex_t g_table_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -217,10 +217,13 @@ static int usrsctp_recv_cb(struct socket *sock, union sctp_sockstore addr, void 
 static void bk_global_init(void) {
     juice_set_log_level(JUICE_LOG_LEVEL_NONE);
     g_srtp_ok = (srtp_init() == srtp_err_status_ok) ? 1 : 0;
+}
+
+// usrsctp_init starts timer threads even without an association.
+static void bk_sctp_init(void) {
     usrsctp_init(0, usrsctp_conn_output_cb, NULL);
     usrsctp_sysctl_set_sctp_ecn_enable(0);
     usrsctp_sysctl_set_sctp_nrsack_enable(0);
-    g_usrsctp_ok = 1;
 }
 
 static bk_webrtc_session *find_session_table_locked(uint64_t handle) {
@@ -882,7 +885,7 @@ static int usrsctp_recv_cb(struct socket *sock, union sctp_sockstore addr, void 
 }
 
 static int start_sctp_locked(bk_webrtc_session *s) {
-    if (!g_usrsctp_ok || s->sctp_started || !s->dtls_ready) return 0;
+    if (!s->sctp_enabled || s->sctp_started || !s->dtls_ready) return 0;
     void *addr_key = (void *)(uintptr_t)s->handle;
     usrsctp_register_address(addr_key);
 
@@ -1609,9 +1612,15 @@ static void poll_listener_locked(bk_webrtc_session *s) {
 }
 
 int32_t bk_webrtc_enable_sctp(uint64_t handle, uint16_t local_port, uint16_t remote_port) {
-    bk_webrtc_session *s = lookup_session(handle);
-    if (!s || !g_usrsctp_ok) return 0;
+    bk_webrtc_session *s = acquire_session(handle);
+    if (!s) return 0;
     pthread_mutex_lock(&s->mu);
+    if (!s->in_use) {
+        pthread_mutex_unlock(&s->mu);
+        release_session(s);
+        return 0;
+    }
+    pthread_once(&g_sctp_once, bk_sctp_init);
     s->sctp_enabled = 1;
     s->sctp_local_port = local_port ? local_port : 5000;
     s->sctp_remote_port = remote_port ? remote_port : 5000;
@@ -1619,6 +1628,7 @@ int32_t bk_webrtc_enable_sctp(uint64_t handle, uint16_t local_port, uint16_t rem
         start_sctp_locked(s);
     }
     pthread_mutex_unlock(&s->mu);
+    release_session(s);
     return 1;
 }
 

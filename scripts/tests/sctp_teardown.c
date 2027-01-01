@@ -21,7 +21,8 @@ static ssize_t test_sendv(struct socket *sock, const void *data, size_t len,
                           struct sockaddr *to, int count, void *info, socklen_t info_len,
                           unsigned int type, int flags);
 
-#define usrsctp_init usrsctp_init_nothreads
+static int init_calls;
+#define usrsctp_init(...) (init_calls++, usrsctp_init_nothreads(__VA_ARGS__))
 #define usrsctp_close test_close
 #define usrsctp_sendv test_sendv
 #define pthread_mutex_lock(mu) test_mutex_lock(mu)
@@ -274,16 +275,56 @@ static void *timer_main(void *arg) {
     return NULL;
 }
 
-// The real library makes the callback from its timer, so this also shows that it
-// holds no lock there that bk_webrtc_destroy needs to close the socket.
-static void destroy_during_timer_callback(void) {
-    uint64_t a = create(1), b = create(0);
+static void exchange_fingerprints(uint64_t a, uint64_t b) {
     uint8_t fp[96];
     int32_t n = bk_webrtc_local_fingerprint(a, fp, sizeof(fp));
     assert(n > 0 && bk_webrtc_set_remote_fingerprint(b, fp, (size_t)n));
     n = bk_webrtc_local_fingerprint(b, fp, sizeof(fp));
     assert(n > 0 && bk_webrtc_set_remote_fingerprint(a, fp, (size_t)n));
+}
+
+static void *enable_parked(void *arg) {
+    park_before_lock = 1;
+    assert(!bk_webrtc_enable_sctp(*(uint64_t *)arg, 0, 0));
+    return NULL;
+}
+
+// The self-check uses only DTLS-SRTP. An enable that loses to destroy must
+// also leave the process-wide SCTP timers unstarted.
+static void destroy_before_enable_locks(void) {
+    uint64_t a = create(1), b = create(0);
+    exchange_fingerprints(a, b);
+    assert(bk_webrtc_dtls_step(a) == 1);
+    settle(a, b);
+    uint8_t rtp[] = {0x80, 111, 0, 1, 0, 0, 3, 192, 1, 2, 3, 4, 0xf8, 0xff, 0xfe};
+    uint8_t out[sizeof(rtp)];
+    assert(bk_webrtc_send_rtp(a, rtp, sizeof(rtp)) > 0);
+    settle(a, b);
+    assert(bk_webrtc_recv_rtp(b, out, sizeof(out)) == sizeof(rtp));
+    assert(!memcmp(rtp, out, sizeof(rtp)));
+    bk_webrtc_destroy(b);
+    assert(!bk_webrtc_enable_sctp(b, 0, 0));
+    assert(init_calls == 0);
+
+    watch(lookup_session(a));
+    pthread_t thread = start(enable_parked, &a);
+    await_arrivals(1);
+    bk_webrtc_destroy(a);
+    give_ticket();
+    finish(thread);
+    assert(get(&freed) == 1 && init_calls == 0);
+    watch(NULL);
+}
+
+// The real library makes the callback from its timer, so this also shows that it
+// holds no lock there that bk_webrtc_destroy needs to close the socket.
+static void destroy_during_timer_callback(void) {
+    uint64_t a = create(1), b = create(0);
+    exchange_fingerprints(a, b);
+    assert(init_calls == 0);
+    assert(bk_webrtc_enable_sctp(a, 0, 0) && init_calls == 1);
     assert(bk_webrtc_enable_sctp(a, 5000, 5000) && bk_webrtc_enable_sctp(b, 5000, 5000));
+    assert(init_calls == 1);
     assert(bk_webrtc_open_datachannel(a, (const uint8_t *)"_reliable", 9, 1));
     assert(bk_webrtc_dtls_step(a) == 1);
     settle(a, b);
@@ -306,6 +347,7 @@ static void destroy_during_timer_callback(void) {
 int main(void) {
     signal(SIGALRM, deadlocked);
     alarm(10); // Only bounds a deadlock; no result depends on it.
+    destroy_before_enable_locks();
     destroy_while_callback_runs();
     destroy_before_callbacks_lock();
     destroy_during_timer_callback();
