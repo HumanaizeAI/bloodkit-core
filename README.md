@@ -9,16 +9,16 @@
 
 Built by [Humanaize Labs](https://humanaizelabs.com/) in Blood and C. **Experimental alpha** · [Setup](runtime/README.md) · [Benchmarks](benchmarks/README.md) · [Apache 2.0](LICENSE)
 
-<a href="https://github.com/HumanaizeAI/bloodkit-core/releases/download/v0.1.0-alpha.1/BloodKit-Core.mp4">
+<a href="https://github.com/HumanaizeAI/bloodkit-core/releases/download/v0.1.0-alpha.2/BloodKit-Core.mp4">
   <picture>
     <source media="(prefers-reduced-motion: reduce)" srcset=".github/assets/poster.jpg">
-    <img alt="Watch the 24-second BloodKit launch film. Earlier local benchmarks compare voice memory and room API performance." src=".github/assets/launch.webp" width="840">
+    <img alt="Watch the 26.5-second BloodKit launch film. Local UDP benchmarks compare connect time and memory against stock LiveKit Server 1.14.1." src=".github/assets/launch.webp" width="840">
   </picture>
 </a>
 
-[Watch the launch film with sound · 24 seconds, 1080p](https://github.com/HumanaizeAI/bloodkit-core/releases/download/v0.1.0-alpha.1/BloodKit-Core.mp4) · [Read the figures shown in the film](benchmarks/README.md#launch-film)
+[Watch the launch film with sound · 26.5 seconds, 1080p](https://github.com/HumanaizeAI/bloodkit-core/releases/download/v0.1.0-alpha.2/BloodKit-Core.mp4) · [Read the benchmark tables](benchmarks/README.md)
 
-The film uses earlier builds. The tables below compare the current code with stock LiveKit Server 1.14.1.
+All figures in the film come from the same-machine UDP benchmark run against stock LiveKit Server 1.14.1 below.
 
 ## What fits in one process
 
