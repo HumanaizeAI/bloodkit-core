@@ -66,6 +66,21 @@ def lint(sources):
     if 'parse_negotiated_rtp(' not in pump.partition('observe_rtp(')[0]:
         yield HOST, line, 'BK021', 'Match incoming RTP against negotiated payload types before tracking packets'
 
+    line, step = function(clean[HOST], r'BloodKitDaemon\.step_with_replies')
+    before, poll, _ = step.partition('NativeNet.poll_fds(')
+    if not poll or ('letfd=NativeWebRtc.tcp_poll_fd(ps.handle)'
+                    'iffd>=0{fds.push(fd)interest.push(NET_READ)}' not in before):
+        yield HOST, line, 'BK022', 'Wake for publisher TCP input before waiting for timed work'
+
+    transport = ''.join(clean[WEBRTC].split())
+    drive = transport.partition('staticint32_tdrive_dtls_locked(')[2]
+    if ('if(waiting_for_client_route(s))return1;' not in drive.partition('SSL_do_handshake(')[0]
+            or 'if(!s->dtls_ready&&waiting_for_client_route(s))return0;' not in transport):
+        yield WEBRTC, 1, 'BK023', 'Wait for the client route before starting DTLS or buffering records'
+
+    if 'BIO_set_callback_ex(s->wbio,keep_dtls_datagrams);' not in transport:
+        yield WEBRTC, 1, 'BK024', 'Keep outbound DTLS datagram boundaries on the memory BIO'
+
     for fn in ('flush_tcp_locked', 'send_wire_locked'):
         body = clean[WEBRTC].partition('static int ' + fn + '(')[2].partition('\n}')[0]
         if not body or re.search(r'\b(poll|write_all_fd)\s*\(', body):
