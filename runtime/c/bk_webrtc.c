@@ -706,6 +706,15 @@ static void flush_dtls_wbio_locked(bk_webrtc_session *s) {
     }
 }
 
+// OpenSSL writes one datagram at a time, but a memory BIO joins them. Send the
+// previous one first so a long flight never exceeds the MTU given to SSL_set_mtu.
+static long keep_dtls_datagrams(BIO *bio, int op, const char *data, size_t len, int argi,
+                                long argl, int ret, size_t *processed) {
+    (void)data, (void)len, (void)argi, (void)argl, (void)processed;
+    if (op == BIO_CB_WRITE) flush_dtls_wbio_locked((bk_webrtc_session *)BIO_get_callback_arg(bio));
+    return ret;
+}
+
 // Encrypts and sends what usrsctp_conn_output_cb queued. Call it after entering
 // libusrsctp with the session lock; poll_transport picks up timer packets.
 static void flush_sctp_out_locked(bk_webrtc_session *s) {
@@ -1139,6 +1148,12 @@ static void drain_dtls_appdata_locked(bk_webrtc_session *s) {
     flush_dtls_wbio_locked(s);
 }
 
+static int waiting_for_client_route(const bk_webrtc_session *s) {
+    if (!s->is_client || !s->use_ice || s->ice_tcp_active) return 0;
+    return s->proxy.listen_port ||
+           (s->ice_state != JUICE_STATE_CONNECTED && s->ice_state != JUICE_STATE_COMPLETED);
+}
+
 static int32_t drive_dtls_locked(bk_webrtc_session *s) {
     if (s->dtls_ready) {
         if (s->sctp_enabled && !s->sctp_started) {
@@ -1148,6 +1163,8 @@ static int32_t drive_dtls_locked(bk_webrtc_session *s) {
         flush_pending_dcs_locked(s);
         return 2;
     }
+    // Starting before ICE selects a route loses the ClientHello and waits for a retry.
+    if (waiting_for_client_route(s)) return 1;
     int r = SSL_do_handshake(s->ssl);
     flush_dtls_wbio_locked(s);
     if (r == 1 || SSL_is_init_finished(s->ssl)) {
@@ -1169,6 +1186,7 @@ static int handle_datagram_locked(bk_webrtc_session *s, const uint8_t *data, siz
     // 20..63   -> DTLS (handshake + SCTP application data)
     // 128..191 -> RTP / RTCP
     if (first >= 20 && first <= 63) {
+        if (!s->dtls_ready && waiting_for_client_route(s)) return 0;
         if (BIO_write(s->rbio, data, (int)len) <= 0) return 0;
         s->dtls_read_blocked = 0;
         if (s->dtls_ready) {
@@ -1335,6 +1353,8 @@ uint64_t bk_webrtc_create(uint8_t is_client, uint8_t use_ice,
     }
     BIO_set_mem_eof_return(s->rbio, -1);
     BIO_set_mem_eof_return(s->wbio, -1);
+    BIO_set_callback_arg(s->wbio, (char *)s);
+    BIO_set_callback_ex(s->wbio, keep_dtls_datagrams);
     SSL_set_bio(s->ssl, s->rbio, s->wbio);
     SSL_set_options(s->ssl, SSL_OP_NO_QUERY_MTU);
     SSL_set_mtu(s->ssl, 1200);
@@ -1949,6 +1969,16 @@ int32_t bk_webrtc_ice_tcp_active(uint64_t handle) {
     int active = s->ice_tcp_active ? 1 : 0;
     pthread_mutex_unlock(&s->mu);
     return active;
+}
+
+int32_t bk_webrtc_tcp_poll_fd(uint64_t handle) {
+    bk_webrtc_session *s = lookup_session(handle);
+    if (!s) return -1;
+    pthread_mutex_lock(&s->mu);
+    // During setup a UDP callback can still replace the TCP route.
+    int fd = s->ice_tcp_active && s->dtls_ready ? s->tcp.fd : -1;
+    pthread_mutex_unlock(&s->mu);
+    return fd;
 }
 
 int32_t bk_webrtc_dtls_step(uint64_t handle) {

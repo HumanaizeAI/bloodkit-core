@@ -68,6 +68,29 @@ static int readable(int fd) {
     return n;
 }
 
+static void check_tcp_wakeup(void) {
+    bk_webrtc_session *s = opened();
+    int pair[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+    assert(set_fd_nonblock(pair[0]));
+    s->tcp.fd = pair[0];
+    s->ice_tcp_active = 1;
+    assert(bk_webrtc_tcp_poll_fd(s->handle) == -1);
+    s->dtls_ready = 1;
+    int fd = bk_webrtc_tcp_poll_fd(s->handle);
+    assert(fd >= 0 && !readable(fd));
+    const uint8_t frame[2] = {0, 0}; // RFC 4571 null frame
+    assert(write(pair[1], frame, sizeof(frame)) == sizeof(frame));
+    assert(readable(fd) && "TCP input must wake the host before it polls the transport");
+    assert(bk_webrtc_poll_transport(s->handle));
+    assert(!readable(fd));
+    close(pair[1]);
+    assert(bk_webrtc_poll_transport(s->handle));
+    assert(!s->ice_tcp_active);
+    assert(bk_webrtc_tcp_poll_fd(s->handle) == -1);
+    bk_webrtc_destroy(s->handle);
+}
+
 static void check_wakeup(void) {
     bk_webrtc_session *s = opened();
     int fd = bk_webrtc_dc_poll_fd(s->handle);
@@ -103,6 +126,7 @@ static void check_wakeup(void) {
 }
 
 int main(void) {
+    check_tcp_wakeup();
     check_wakeup();
     // Never deliver the trailing bytes of an oversized partial message as a new one.
     for (int reliable = 0; reliable <= 1; ++reliable) {

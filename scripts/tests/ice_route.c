@@ -1,4 +1,4 @@
-// Inject receive events directly so these guards have no socket or timer dependency.
+// Inject ICE events directly so the checks run without a network or timer.
 #include <assert.h>
 #include <stdio.h>
 #include <juice/juice.h>
@@ -28,7 +28,9 @@ static void early_client_hello(juice_state_t next) {
     on_ice_state(s->ice, JUICE_STATE_CONNECTING, s);
     assert(bk_webrtc_dtls_step(client) == 1);
     uint8_t hello[BK_MAX_PKT];
-    int n = bk_webrtc_pop_outbound(client, hello, sizeof hello);
+    int n = 0, part;
+    // A hello longer than the MTU leaves in pieces. Present it as one datagram.
+    while ((part = bk_webrtc_pop_outbound(client, hello + n, sizeof hello - n)) > 0) n += part;
     assert(n > 13 && hello[13] == SSL3_MT_CLIENT_HELLO);
     on_ice_recv(s->ice, (const char *)hello, n, s);
     memset(hello, 0, sizeof hello); // libjuice owns the receive buffer.
@@ -51,7 +53,41 @@ static void early_client_hello(juice_state_t next) {
     bk_webrtc_destroy(client);
 }
 
+// The host polls DTLS while the subscriber is still establishing its TCP route.
+static void wait_for_tcp_route(int proxy) {
+    uint64_t id = bk_webrtc_create(1, 0, NULL, 0, NULL, 0, 0);
+    bk_webrtc_session *s = lookup_session(id);
+    assert(s);
+    s->use_ice = 1;
+    s->ice_state = JUICE_STATE_CONNECTING;
+    if (proxy) {
+        s->proxy.listen_port = 7881;
+        on_ice_state(NULL, JUICE_STATE_CONNECTED, s); // No UDP path in proxy mode.
+    }
+    assert(bk_webrtc_dtls_step(id) == 1);
+    const char early[14] = {SSL3_RT_HANDSHAKE, (char)0xfe, (char)0xfd, [12] = 1};
+    on_ice_recv(NULL, early, sizeof early, s);
+    assert(BIO_ctrl_pending(s->rbio) == 0);
+    struct timeval timeout;
+    assert(!DTLSv1_get_timeout(s->ssl, &timeout));
+
+    int pair[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+    s->tcp.fd = pair[0];
+    s->ice_tcp_active = 1;
+    assert(bk_webrtc_dtls_step(id) == 1);
+    uint8_t frame[2 + DTLS1_RT_HEADER_LENGTH + 1];
+    assert(fcntl(pair[1], F_SETFL, O_NONBLOCK) == 0);
+    assert(recv(pair[1], frame, sizeof frame, 0) == sizeof frame);
+    assert(frame[2] == SSL3_RT_HANDSHAKE && frame[2 + DTLS1_RT_HEADER_LENGTH] == SSL3_MT_CLIENT_HELLO);
+    close(pair[1]);
+    disconnect_tcp_locked(s);
+    bk_webrtc_destroy(id);
+}
+
 int main(void) {
+    wait_for_tcp_route(0);
+    wait_for_tcp_route(1);
     early_client_hello(JUICE_STATE_CONNECTED);
     early_client_hello(JUICE_STATE_COMPLETED);
     early_client_hello(JUICE_STATE_FAILED);

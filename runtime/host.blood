@@ -2702,6 +2702,18 @@ pub fn BloodKitDaemon.step_with_replies(mut d: BloodKitDaemon, poll_timeout_ms: 
             }
         }
     }
+    // TCP input is only consumed by the host, so it cannot signal a queue
+    // wakeup until after this wait. Keep existing wakeups first at capacity.
+    for c in d.conns {
+        if fds.len() >= MAX_POLL_FDS { break }
+        if !c.closed && c.phase == .RtcWs && c.pub_rtc is .Some(ps) {
+            let fd = NativeWebRtc.tcp_poll_fd(ps.handle)
+            if fd >= 0 {
+                fds.push(fd)
+                interest.push(NET_READ)
+            }
+        }
+    }
     let ready: Vec<u8> = Vec.filled(fds.len(), 0u8)
     let _ = NativeNet.poll_fds(fds.view_of(), interest.view_of(), if replies.is_empty() { poll_timeout_ms } else { 0 }, mut ready.view_of_mut())
     let now_ms = NativeNet.now_ms()

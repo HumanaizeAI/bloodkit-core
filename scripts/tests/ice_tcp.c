@@ -264,11 +264,39 @@ static void test_trickle_address_family(void) {
     bk_webrtc_destroy(ipv4);
 }
 
+// Peers such as Pion drop a packet larger than their MTU, on TCP as well as UDP.
+static void test_dtls_packets_fit_mtu(void) {
+    uint64_t peer[2] = {bk_webrtc_create(1, 0, NULL, 0, NULL, 0, 0),
+                        bk_webrtc_create(0, 0, NULL, 0, NULL, 0, 0)};
+    assert(peer[0] && peer[1]);
+    for (int i = 0; i < 2; i++) {
+        uint8_t fp[96];
+        int n = bk_webrtc_local_fingerprint(peer[i], fp, sizeof(fp));
+        assert(n > 0 && bk_webrtc_set_remote_fingerprint(peer[!i], fp, (size_t)n));
+    }
+    int ready = 0;
+    for (int turn = 0; turn < 20 && ready != 3; turn++) {
+        int i = turn % 2, n;
+        int state = bk_webrtc_dtls_step(peer[i]);
+        assert(state);
+        if (state == 2) ready |= 1 << i;
+        uint8_t packet[4096];
+        while ((n = bk_webrtc_pop_outbound(peer[i], packet, sizeof(packet))) > 0) {
+            assert(n <= 1200);
+            assert(bk_webrtc_feed_datagram(peer[!i], packet, (size_t)n));
+        }
+    }
+    assert(ready == 3);
+    bk_webrtc_destroy(peer[0]);
+    bk_webrtc_destroy(peer[1]);
+}
+
 int main(void) {
     unsetenv("BLOODKIT_TCP_LISTEN_PORT");
     unsetenv("BLOODKIT_TCP_PUBLIC_IP");
     unsetenv("BLOODKIT_TCP_PUBLIC_PORT");
     test_trickle_address_family();
+    test_dtls_packets_fit_mtu();
     pc local = create_pc(LOOPBACK, 1);
     reject_bad_requests(local, local.port);
     uint8_t buf[1028];
