@@ -58,6 +58,20 @@ Message p95 fell below 0.99 ms in 1/7 BloodKit calls and 0/7 LiveKit calls. The 
 | Idle RSS (MiB) | 7.938 (7.844–7.969) | 43.766 (42.703–44.438) | 7/7 |
 | Peak sampled RSS (MiB) | 16.250 (16.094–16.406) | 56.266 (55.703–56.703) | 7/7 |
 
+### TCP voice repeat
+
+Both servers completed five more calls with the same binaries. The one-minute load average went from 6.34 to 8.95. The medians below are for this repeat alone. See `voice_repeat` in [the raw data](transport.json).
+
+| Median per call | BloodKit Core | LiveKit 1.14.1 |
+|---|---:|---:|
+| Both joins plus first audio (ms) | 467.634 | 2,077.685 |
+| Publish to first audio (ms) | 41.614 | 42.931 |
+| Audio transit p95 (ms) | 0.546 | 0.908 |
+| Reliable message round trip p95 (ms) | 1.639 | 2.401 |
+| Steady server CPU (ms/s) | 22.521 | 14.564 |
+
+Across both voice series only 3 of 12 BloodKit calls kept message p95 below 0.99 ms. The startup advantage held, and CPU use remained higher.
+
 ## Sustained UDP messaging
 
 Both servers completed all 7 calls. System load average (one minute) started at 5.62 and ended at 6.14.
@@ -116,6 +130,8 @@ Install the [native prerequisites](../runtime/README.md), Go 1.26, Python 3.11+ 
 export GOMAXPROCS=2 BLOOD_JOBS=3
 python3 scripts/update_pstack.py fetch --dest .pstack/plugin
 scripts/ci-linux-runtime.sh
+# Rebuild with the default Blood toolchain used for the measurements.
+env -u BLOOD_CC blood build bloodkit_runtime.main --offline --release -o dist/bloodkit-host
 (cd benchmarks/probe && go mod download && go mod verify && go test ./... && ./go-tcp.sh test ./... && go build -trimpath -o ../../dist/probe . && ./go-tcp.sh build -trimpath -o ../../dist/probe-tcp .)
 LK="$(command -v livekit-server)"
 "$LK" --version

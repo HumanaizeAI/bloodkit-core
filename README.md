@@ -57,7 +57,7 @@ Two clients joined a fresh room on the same Mac. One published synthetic Opus au
 | Room API · CPU per 400 requests (ms) | 10.075 | 107.393 | 5/5 |
 | Room API · request p95 (ms) | 0.143 | 0.385 | 5/5 |
 
-Both servers completed 28 calls, including six redundant audio startup tests, and 2,000 timed room requests. Most of the TCP startup difference came from joining the room. After publication, median first audio was within a millisecond of LiveKit. BloodKit's message p95 was below 0.99 ms in 6 of 15 TCP calls with sustained traffic. Scheduler delays and audio gaps remain visible in the individual runs.
+In the first series both servers completed 28 calls, including six redundant audio startup tests, and 2,000 timed room requests. Most of the TCP startup difference came from joining the room. After publication, median first audio was within a millisecond of LiveKit. BloodKit's message p95 was below 0.99 ms in 5 of 8 sustained TCP messaging calls and 3 of 12 TCP voice calls, including five follow-up calls per server. Scheduler delays and audio gaps remain visible in the individual runs.
 
 Use these results for local comparisons. Wide-area latency, production capacity and hosting bills require separate measurements.
 
