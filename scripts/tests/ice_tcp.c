@@ -8,6 +8,7 @@
 #include <errno.h>
 #include <netinet/tcp.h>
 #include <openssl/hmac.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -327,6 +328,10 @@ int main(void) {
     expect_result(b, fb, 6);
     close(fb);
     bk_webrtc_destroy(b.id);
+    // The listener closes on destroy. Wait for its FIN to reach the peer,
+    // then still require orderly EOF rather than a timeout or a reset.
+    struct pollfd closing = { .fd = slow, .events = POLLIN };
+    assert(poll(&closing, 1, 2000) == 1);
     assert(recv(slow, buf, 1, MSG_DONTWAIT) == 0);
     close(slow);
     // A signed check may precede the answer. An incompatible answer must
