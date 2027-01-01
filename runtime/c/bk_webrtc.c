@@ -159,6 +159,7 @@ typedef struct bk_webrtc_session {
     juice_agent_t *ice;
     int ice_state;
     _Atomic int direct_ipv4;
+    bk_pkt_slot early_hello;
 
     // Passive ICE-TCP (RFC 6544 + RFC 4571)
     bk_tcp_proxy proxy;
@@ -1161,8 +1162,18 @@ static void on_ice_state(juice_agent_t *agent, juice_state_t state, void *user_p
     bk_webrtc_session *s = (bk_webrtc_session *)user_ptr;
     pthread_mutex_lock(&s->mu);
     s->ice_state = (int)state;
-    if ((state == JUICE_STATE_CONNECTED || state == JUICE_STATE_COMPLETED) && s->is_client && !s->dtls_ready) {
-        drive_dtls_locked(s);
+    if (state == JUICE_STATE_CONNECTED || state == JUICE_STATE_COMPLETED) {
+        size_t len = s->early_hello.len;
+        s->early_hello.len = 0;
+        if (s->in_use && !s->dtls_ready) {
+            if (s->is_client) {
+                drive_dtls_locked(s);
+            } else if (len && !s->ice_tcp_active && !s->proxy.listen_port) {
+                handle_datagram_locked(s, s->early_hello.data, len);
+            }
+        }
+    } else if (state == JUICE_STATE_FAILED || state == JUICE_STATE_DISCONNECTED) {
+        s->early_hello.len = 0;
     }
     pthread_mutex_unlock(&s->mu);
 }
@@ -1183,12 +1194,24 @@ static void on_ice_recv(juice_agent_t *agent, const char *data, size_t size, voi
     if (!s->proxy.listen_port) {
         // libjuice may deliver datagrams before its checks succeed. An earlier
         // TCP check can yield to UDP only during setup on a connected ICE path.
-        if (s->ice_tcp_active && !s->dtls_ready &&
-            (s->ice_state == JUICE_STATE_CONNECTED || s->ice_state == JUICE_STATE_COMPLETED) &&
+        int connected = s->ice_state == JUICE_STATE_CONNECTED || s->ice_state == JUICE_STATE_COMPLETED;
+        if (s->ice_tcp_active && !s->dtls_ready && connected &&
             size > 13 && size <= BK_MAX_PKT && data[0] == SSL3_RT_HANDSHAKE) {
             disconnect_tcp_locked(s);
         }
-        if (!s->ice_tcp_active) handle_datagram_locked(s, (const uint8_t *)data, size);
+        // Without a selected pair libjuice can silently drop the server flight.
+        // Keep one ClientHello outside OpenSSL until we can send the reply.
+        if (!s->ice_tcp_active && !connected && !s->is_client && !s->dtls_ready) {
+            if (!s->early_hello.len &&
+                (s->ice_state == JUICE_STATE_GATHERING || s->ice_state == JUICE_STATE_CONNECTING) &&
+                size > DTLS1_RT_HEADER_LENGTH + DTLS1_HM_HEADER_LENGTH && size <= BK_MAX_PKT &&
+                data[0] == SSL3_RT_HANDSHAKE && data[DTLS1_RT_HEADER_LENGTH] == SSL3_MT_CLIENT_HELLO) {
+                memcpy(s->early_hello.data, data, size);
+                s->early_hello.len = (uint16_t)size;
+            }
+        } else if (!s->ice_tcp_active) {
+            handle_datagram_locked(s, (const uint8_t *)data, size);
+        }
     }
     pthread_mutex_unlock(&s->mu);
 }
@@ -1579,6 +1602,7 @@ static void poll_listener_locked(bk_webrtc_session *s) {
             disconnect_tcp_locked(s);
             return;
         }
+        s->early_hello.len = 0;
         s->ice_tcp_active = 1;
         if (!send_binding_success_locked(s, s->tcp.transaction)) disconnect_tcp_locked(s);
     }
