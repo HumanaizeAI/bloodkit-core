@@ -3,6 +3,7 @@
 
 import argparse
 import hashlib
+import http.client
 import importlib.util
 import json
 import os
@@ -69,6 +70,13 @@ def run_probe(command, env, pid, sample):
 
 
 def trial(binary, kind, probe, workload, red, sample):
+    try:
+        return _trial(binary, kind, probe, workload, red, sample)
+    except (OSError, RuntimeError, subprocess.SubprocessError, http.client.HTTPException, ValueError):
+        return {"valid": False, "error": "trial failed"}
+
+
+def _trial(binary, kind, probe, workload, red, sample):
     samples, warmup, interval = WORKLOADS[workload]
     key, secret = "bench" + secrets.token_hex(8), secrets.token_hex(32)
     with tempfile.TemporaryDirectory(prefix="bk-media-") as scratch:
@@ -97,7 +105,7 @@ def trial(binary, kind, probe, workload, red, sample):
             time.sleep(1)
             cpu, rss_idle = sample(server.pid)
             idle = (cpu - idle_cpu) / 1e6 / (time.monotonic() - idle_start)
-            code, stdout, stderr, rows, client_cpu = run_probe(
+            code, stdout, _, rows, client_cpu = run_probe(
                 [
                     *sandbox,
                     str(probe),
@@ -116,7 +124,7 @@ def trial(binary, kind, probe, workload, red, sample):
                     alive = control.exchange(port, "GET", "/")[0] == 200
                 except OSError:
                     alive = False
-                return {"valid": False, "error": stderr[-200:], "server_healthy": alive}
+                return {"valid": False, "error": "probe failed", "server_healthy": alive}
         finally:
             server.terminate()
             try:
@@ -125,14 +133,33 @@ def trial(binary, kind, probe, workload, red, sample):
                 server.kill()
                 server.wait()
 
-    report = json.loads(stdout)
-    rtt = report["data_rtt"]
+    try:
+        report = json.loads(stdout)
+        rtt, cancel = report["data_rtt"], report["cancel"]
+        total = report["audio_packets_received"]
+        during = report["audio_packets_during_samples"]
+        frame_ms = report["audio_frame_duration_ms"]
+        counts = (report["schema_version"], report["gomaxprocs"], rtt["samples"],
+                  rtt["warmup_samples"], cancel["stale_acks_ignored"])
+        times = (report["publisher_join_ms"], report["subscriber_join_ms"],
+                 report["publish_to_first_audio_rtp_ms"], cancel["ack_rtt_ms"],
+                 rtt["p50_ms"], rtt["p95_ms"], rtt["interval_ms"], frame_ms)
+    except (KeyError, TypeError, ValueError, RecursionError):
+        return {"valid": False, "error": "invalid probe report"}
     if (
-        rtt["samples"] != samples
-        or report["cancel"]["stale_acks_ignored"] != 1
-        or report["audio_packets_received"] < 1
+        any(type(n) is not int for n in (*counts, total, during))
+        or counts != (1, 2, samples, warmup, 1)
+        or any(type(t) not in (int, float) or not 0 <= t <= 60_000 for t in times)
+        or rtt["p50_ms"] > rtt["p95_ms"]
+        or rtt["interval_ms"] != interval or frame_ms != 20
+        or not 0 <= during < total < 2**64  # first packet precedes warmup
     ):
-        return {"valid": False, "error": "probe report is incomplete"}
+        return {"valid": False, "error": "invalid probe report"}
+    # Require 80% of the 20 ms frames due over scheduled pauses alone.
+    # The final sample has no pause. Startup has no scheduled pauses.
+    window_ms = (samples - 1) * interval
+    if during * frame_ms < 0.8 * window_ms or total * frame_ms < 0.8 * (window_ms + warmup * interval):
+        return {"valid": False, "error": "insufficient audio"}
     result = {
         "valid": True,
         "publisher_join_ms": report["publisher_join_ms"],
@@ -154,10 +181,12 @@ def trial(binary, kind, probe, workload, red, sample):
         phase = samples * (interval + rtt["p50_ms"]) / 1e3
         end = usage_at(rows, rows[-1][0] - 0.1)
         begin = usage_at(rows, end[0] - 0.8 * phase)
+        if end[0] <= begin[0]:
+            return {"valid": False, "error": "insufficient CPU samples"}
         result["server_steady_cpu_ms_per_s"] = (
             (end[1] - begin[1]) / 1e6 / (end[0] - begin[0])
         )
-        result["audio_packets_during_samples"] = report["audio_packets_during_samples"]
+        result["audio_packets_during_samples"] = during
     return {k: round(v, 3) if isinstance(v, float) else v for k, v in result.items()}
 
 
