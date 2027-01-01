@@ -34,6 +34,29 @@ priv fn do_leaves(client: i32) -> Vec<LkLeaveRequest> needs { NativeNet } {
     leaves
 }
 
+test "data overflow: adding sender fields can put a chat over the channel limit" {
+    provide { NativeWebRtc } {
+        // Two length-delimited wrappers take three bytes each, and the topic takes nine.
+        let user = LkUserPacket { topic: "lk.chat", payload: Vec.zeroed_u8(MAX_DATA_MESSAGE - 15) }
+        let incoming = encode_data_packet(LkDataPacket { user: .Some(user.clone()) })
+        assert incoming.len() == MAX_DATA_MESSAGE
+
+        user.participant_identity = "guide"
+        user.participant_sid = "PA_guide"
+        let forwarded = encode_data_packet(LkDataPacket {
+            user: .Some(user), participant_identity: "guide", participant_sid: "PA_guide",
+        })
+        assert forwarded.len() > MAX_DATA_MESSAGE
+
+        let queued: Vec<PendingDcMsg> = []
+        assert !deliver_data(mut queued, .None, forwarded, true)
+        assert queued.is_empty()
+        assert deliver_data(mut queued, .None, incoming, true)
+        assert deliver_data(mut queued, .None, forwarded, false)
+        assert queued.len() == 1 && queued[0].reliable && queued[0].data == incoming
+    }
+}
+
 test "data overflow: a reliable message past the limit makes the client rejoin" {
     provide { NativeCrypto, NativeWebRtc, NativeNet } {
         let .Some(d) = rr_test_daemon() else { assert false; return }

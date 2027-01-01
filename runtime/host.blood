@@ -910,6 +910,8 @@ const MAX_PENDING_DATA: u64 = 128
 // Send or queue. A full queue gives up lossy messages first. False means a reliable message
 // could not be kept, so the caller must end the session.
 fn deliver_data(mut queue: Vec<PendingDcMsg>, sub: Option<WebRtcSession>, data: Vec<u8>, reliable: bool) -> bool needs { NativeWebRtc } {
+    // Adding sender fields can make a forwarded packet too large for send_dc on every retry.
+    if data.len() > MAX_DATA_MESSAGE { return !reliable }
     if sub is .Some(target) {
         if queue.is_empty() && target.send_dc(data.view_of(), reliable).is_some() { return true }
     }
