@@ -246,10 +246,28 @@ static void follow_peer_to_udp(void) {
     bk_webrtc_destroy(host.id);
 }
 
+// No gathering or sockets. Exercise the checklist before connectivity checks start.
+static void test_trickle_address_family(void) {
+    const char *remote = "a=ice-ufrag:peer\r\na=ice-pwd:localfixtureonly1234567890\r\n";
+    const char *v6 = "a=candidate:1 1 udp 2122260223 ::1 5000 typ host";
+    const char *v4 = "a=candidate:2 1 UDP 2122260223 127.0.0.1 5001 typ host";
+    uint64_t ipv4 = bk_webrtc_create(0, 1, ADDRESS(LOOPBACK), NULL, 0, 0);
+    uint64_t ipv6 = bk_webrtc_create(0, 1, ADDRESS("::1"), NULL, 0, 0);
+    assert(ipv4 && ipv6);
+    assert(bk_webrtc_ice_set_remote_sdp(ipv4, ADDRESS(remote)));
+    assert(bk_webrtc_ice_set_remote_sdp(ipv6, ADDRESS(remote)));
+    assert(!bk_webrtc_ice_add_remote_candidate(ipv4, ADDRESS(v6)));
+    assert(bk_webrtc_ice_add_remote_candidate(ipv4, ADDRESS(v4)));
+    assert(bk_webrtc_ice_add_remote_candidate(ipv6, ADDRESS(v6)));
+    bk_webrtc_destroy(ipv6);
+    bk_webrtc_destroy(ipv4);
+}
+
 int main(void) {
     unsetenv("BLOODKIT_TCP_LISTEN_PORT");
     unsetenv("BLOODKIT_TCP_PUBLIC_IP");
     unsetenv("BLOODKIT_TCP_PUBLIC_PORT");
+    test_trickle_address_family();
     pc local = create_pc(LOOPBACK, 1);
     reject_bad_requests(local, local.port);
     uint8_t buf[1028];

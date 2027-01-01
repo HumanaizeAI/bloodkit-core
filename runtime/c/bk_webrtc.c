@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
@@ -157,6 +158,7 @@ typedef struct bk_webrtc_session {
 
     juice_agent_t *ice;
     int ice_state;
+    _Atomic int direct_ipv4;
 
     // Passive ICE-TCP (RFC 6544 + RFC 4571)
     bk_tcp_proxy proxy;
@@ -1283,6 +1285,8 @@ uint64_t bk_webrtc_create(uint8_t is_client, uint8_t use_ice,
         memset(&cfg, 0, sizeof(cfg));
         cfg.concurrency_mode = JUICE_CONCURRENCY_MODE_POLL;
         cfg.bind_address = s->proxy.listen_port ? NULL : bind_c;
+        struct in_addr bind_ip;
+        s->direct_ipv4 = cfg.bind_address && inet_pton(AF_INET, cfg.bind_address, &bind_ip) == 1;
         cfg.stun_server_host = s->proxy.listen_port ? NULL : stun_c;
         cfg.stun_server_port = stun_port;
         cfg.cb_state_changed = on_ice_state;
@@ -1371,6 +1375,8 @@ int32_t bk_webrtc_add_turn(uint64_t handle,
     srv.port = port;
     srv.username = user;
     srv.password = pass;
+    // A relay can reach a different address family than the bound socket.
+    s->direct_ipv4 = 0;
     int rc = juice_add_turn_server(s->ice, &srv);
     free(host);
     free(user);
@@ -1831,13 +1837,23 @@ int32_t bk_webrtc_ice_set_remote_sdp(uint64_t handle, const uint8_t *sdp_ptr, si
     return rc == JUICE_ERR_SUCCESS ? 1 : 0;
 }
 
+// libjuice allocates a paced check even for a peer the bound socket cannot reach.
+static int ipv6_udp_candidate(const char *cand) {
+    char transport[5], address[47];
+    struct in6_addr ip;
+    return sscanf(cand, "a=candidate:%*s %*s %4s %*s %46s", transport, address) == 2 &&
+           !strcasecmp(transport, "udp") && inet_pton(AF_INET6, address, &ip) == 1 &&
+           !IN6_IS_ADDR_V4MAPPED(&ip);
+}
+
 int32_t bk_webrtc_ice_add_remote_candidate(uint64_t handle, const uint8_t *cand_ptr, size_t cand_len) {
     bk_webrtc_session *s = lookup_session(handle);
     if (!s || !s->ice) return 0;
     if (s->proxy.listen_port) return cand_ptr && cand_len;
     char *cand = dup_cstr(cand_ptr, cand_len);
     if (!cand) return 0;
-    int rc = juice_add_remote_candidate(s->ice, cand);
+    int rc = s->direct_ipv4 && ipv6_udp_candidate(cand)
+                 ? JUICE_ERR_IGNORED : juice_add_remote_candidate(s->ice, cand);
     free(cand);
     return rc == JUICE_ERR_SUCCESS ? 1 : 0;
 }
