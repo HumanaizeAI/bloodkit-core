@@ -142,6 +142,62 @@ test "RTP parser skips CSRCs, other extensions and padding, and rejects malforme
     assert parse_rtp(rtcp_sender_report) is .None
 }
 
+test "publisher RED normalizes primary and recovered Opus for both subscriber codecs" {
+    let room = RoomForwarder.new("tenant", "lobby")
+    room.subscribe(listener("agent", .Opus, 0))
+    room.subscribe(listener("browser", .Red, 0))
+
+    let first = media(.Red, 10, 0, move [109u8, 0xF8, 109, 237])
+    assert normalize_red_opus(mut first, 109)
+    let start = room.forward_rtp("caller", first)
+    assert start.len() == 2
+    assert same_bytes(start[0].frame.payload, [0xF8u8, 109, 237])
+    assert same_bytes(start[1].frame.payload, [111u8, 0xF8, 109, 237])
+
+    let next = media(.Red, 13, 2880, red_bytes(3))
+    next.payload[0] = 237
+    next.payload[4] = 237
+    next.payload[8] = 109
+    assert normalize_red_opus(mut next, 109)
+    let out = room.forward_rtp("caller", next)
+    assert out.len() == 4
+    for i in 0..3u64 {
+        assert out[i].frame.codec == .Opus && out[i].frame.payload_type == 111
+        assert out[i].frame.sequence_number == (11 + i).to_u16()
+        assert out[i].frame.timestamp == ((i + 1) * 960).to_u32()
+        assert same_bytes(out[i].frame.payload, opus_bytes(i + 1))
+    }
+    assert out[3].frame.codec == .Red && out[3].frame.payload_type == 63
+    assert same_bytes(out[3].frame.payload, red_bytes(3))
+}
+
+test "publisher RED rejects truncated blocks and unnegotiated PTs before rewriting" {
+    let raw: [u8; 12] = [237, 30, 0, 1, 237, 15, 0, 1, 109, 1, 2, 3]
+    for n in 0..raw.len() {
+        let short = media(.Red, 1, 1920, raw[..n].to_vec())
+        assert !normalize_red_opus(mut short, 109)
+    }
+    let oversized = media(.Red, 1, 1920, move [237u8, 15, 1, 1, 109, 1, 2])
+    assert !normalize_red_opus(mut oversized, 109)
+    // Even PT 111 is wrong when only 109 was negotiated.
+    for at in [0u64, 4, 8] {
+        let mixed = media(.Red, 1, 1920, raw.to_vec())
+        mixed.payload[at] = (raw[at] & 128) | 111u8
+        let before = mixed.payload.clone()
+        assert !normalize_red_opus(mut mixed, 109)
+        assert same_bytes(mixed.payload, before)
+    }
+}
+
+test "plain Opus and canonical RED retain their payload bytes" {
+    let plain = media(.Opus, 1, 960, move [237u8, 109, 111])
+    assert normalize_red_opus(mut plain, 109)
+    assert same_bytes(plain.payload, [237u8, 109, 111])
+    let red = media(.Red, 2, 1920, red_bytes(2))
+    assert normalize_red_opus(mut red, 111)
+    assert same_bytes(red.payload, red_bytes(2))
+}
+
 test "RED to Opus recovers two of every three lost packets across sequence rollover" {
     let room = RoomForwarder.new("tenant-a", "lobby")
     room.subscribe(listener("agent", .Opus, 0))

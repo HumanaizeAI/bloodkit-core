@@ -2365,6 +2365,7 @@ priv fn pump_webrtc_and_agents(mut d: BloodKitDaemon, now_ms: u64) needs { Nativ
                     raw_rtp.view_of(), d.conns[i].pub_playout_ext_id,
                     d.conns[i].pub_opus_pt, d.conns[i].pub_red_pt,
                 ) else { continue }
+                if !normalize_red_opus(mut frame, d.conns[i].pub_opus_pt) { continue }
                 let missing = d.conns[i].pub_rtcp.observe_rtp(frame.ssrc, frame.sequence_number)
                 if !missing.is_empty() {
                     let rtcp_out = d.conns[i].pub_rtcp.build_rr_and_nack(frame.ssrc, missing)
