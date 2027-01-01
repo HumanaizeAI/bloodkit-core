@@ -23,3 +23,26 @@ test "room expiry clears pending jobs and forwarding before a name is reused" {
     assert job.room_name == "new"
     assert h.forwarder.room("rec", "new").is_some()
 }
+
+test "standalone poll waits for the first client only when no timers remain" {
+    provide { NativeCrypto, NativeWebRtc, NativeNet } {
+        let .Some(d) = rr_test_daemon() else { assert false; return }
+        assert d.host.rooms.create_room("rec", "waiting", default_room_limits(), 100)
+        assert standalone_poll_timeout_ms(d) == 2
+        d.host.expire_rooms(60100)
+
+        d.draining.push(DrainingSocket { fd: -1, tx: std.bytes.Bytes.new(), deadline_ms: 60200 })
+        assert standalone_poll_timeout_ms(d) == 2
+        d.close_all()
+
+        let timeout_ms = standalone_poll_timeout_ms(d)
+        assert timeout_ms == -1
+        let .Some(fd) = net_connect_ipv4("127.0.0.1", d.bound_port) else { assert false; return }
+        d.step(timeout_ms)
+        assert d.conns.len() == 1
+        assert standalone_poll_timeout_ms(d) == 2
+        NativeNet.close(fd)
+        d.close_all()
+        NativeNet.close(d.listen_fd)
+    }
+}
