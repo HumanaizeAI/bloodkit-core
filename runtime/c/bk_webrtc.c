@@ -1382,10 +1382,14 @@ uint64_t bk_webrtc_create(uint8_t is_client, uint8_t use_ice,
         s->ice = juice_create(&cfg);
         free(bind_c);
         free(stun_c);
-        char desc[JUICE_MAX_SDP_STRING_LEN];
-        if (!s->ice || juice_get_local_description(s->ice, desc, sizeof(desc)) != JUICE_ERR_SUCCESS ||
-            !ice_attribute(desc, "a=ice-ufrag:", s->tcp.ufrag) ||
-            !ice_attribute(desc, "a=ice-pwd:", s->tcp.pwd)) {
+        // Reading the local description here forces libjuice into the controlling
+        // role before we know who sent the offer. Give TCP and UDP the same
+        // credentials without choosing a role. Base64 of whole triples has no padding.
+        unsigned char random[6 + 18];
+        if (!s->ice || RAND_bytes(random, sizeof(random)) != 1 ||
+            EVP_EncodeBlock((unsigned char *)s->tcp.ufrag, random, 6) != 8 ||
+            EVP_EncodeBlock((unsigned char *)s->tcp.pwd, random + 6, 18) != 24 ||
+            juice_set_local_ice_attributes(s->ice, s->tcp.ufrag, s->tcp.pwd) != JUICE_ERR_SUCCESS) {
             if (s->ice) juice_destroy(s->ice);
             SSL_free(s->ssl);
             SSL_CTX_free(s->ssl_ctx);

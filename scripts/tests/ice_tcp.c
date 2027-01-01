@@ -91,7 +91,8 @@ static void sign_message(const char *pwd, const uint8_t *msg, size_t len, uint8_
     assert(HMAC(EVP_sha1(), pwd, (int)strlen(pwd), msg, len, out, &n) && n == 20);
 }
 
-static size_t binding(uint8_t *frame, pc p, const char *remote, uint8_t tx) {
+static size_t binding_with(uint8_t *frame, pc p, const char *remote, uint8_t tx,
+                           const uint8_t *extra, size_t extra_len) {
     uint8_t *msg = frame + 2;
     memset(msg, 0, 512);
     msg[1] = 1;
@@ -102,6 +103,9 @@ static size_t binding(uint8_t *frame, pc p, const char *remote, uint8_t tx) {
     put16(msg + 20, 6);
     put16(msg + 22, (uint16_t)n);
     size_t pos = 24 + ((n + 3) & ~3);
+    assert(pos + extra_len <= 480);
+    if (extra_len) memcpy(msg + pos, extra, extra_len);
+    pos += extra_len;
     put16(msg + 2, (uint16_t)(pos + 24 - 20));
     put16(msg + pos, 8);
     put16(msg + pos + 2, 20);
@@ -114,6 +118,10 @@ static size_t binding(uint8_t *frame, pc p, const char *remote, uint8_t tx) {
     memcpy(msg + pos + 4, &fp, 4);
     put16(frame, (uint16_t)(pos + 8));
     return pos + 10;
+}
+
+static size_t binding(uint8_t *frame, pc p, const char *remote, uint8_t tx) {
+    return binding_with(frame, p, remote, tx, NULL, 0);
 }
 
 static void send_bytes(int fd, const uint8_t *data, size_t size) {
@@ -264,6 +272,53 @@ static void test_trickle_address_family(void) {
     bk_webrtc_destroy(ipv4);
 }
 
+// An answerer receives the offer before it gathers, like the publisher connection.
+static pc answer_over_udp(int *fd) {
+    pc p = {0};
+    p.id = bk_webrtc_create(0, 1, ADDRESS(LOOPBACK), NULL, 0, 0);
+    assert(p.id);
+    const char *offer = "a=ice-ufrag:peer\r\na=ice-pwd:localfixtureonly1234567890\r\n";
+    assert(bk_webrtc_ice_set_remote_sdp(p.id, ADDRESS(offer)));
+    assert(bk_webrtc_ice_gather(p.id));
+    char desc[4097] = {0}, candidate[1024] = {0};
+    assert(bk_webrtc_ice_local_sdp(p.id, (uint8_t *)desc, sizeof(desc) - 1) > 0);
+    const char *user = strstr(desc, "a=ice-ufrag:"), *pwd = strstr(desc, "a=ice-pwd:");
+    assert(user && sscanf(user + 12, "%256s", p.user) == 1);
+    assert(pwd && sscanf(pwd + 10, "%256s", p.pwd) == 1);
+    assert(bk_webrtc_ice_pop_local_candidate(p.id, (uint8_t *)candidate, sizeof(candidate) - 1) > 0);
+    assert(sscanf(candidate, "a=candidate:%*s 1 UDP %*s " LOOPBACK " %hu", &p.port) == 1);
+
+    struct sockaddr_in addr = { .sin_family = AF_INET, .sin_port = htons(p.port) };
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    *fd = socket(AF_INET, SOCK_DGRAM, 0);
+    assert(*fd >= 0 && !connect(*fd, (struct sockaddr *)&addr, sizeof(addr)));
+    return p;
+}
+
+// Send the offerer's check. Return the type of the next STUN message from the host.
+static int check_as_offerer(pc p, int fd, uint8_t tx, uint8_t tiebreaker) {
+    uint8_t controlling[12] = {0x80, 0x2a, 0, 8}, frame[514], reply[1500];
+    memset(controlling + 4, tiebreaker, 8);
+    size_t n = binding_with(frame, p, "peer", tx, controlling, sizeof(controlling));
+    assert(send(fd, frame + 2, n - 2, 0) == (ssize_t)(n - 2));
+    struct pollfd ready = { .fd = fd, .events = POLLIN };
+    assert(poll(&ready, 1, 2000) == 1 && "host dropped the offerer's check");
+    assert(recv(fd, reply, sizeof(reply), 0) >= 20);
+    return reply[0] << 8 | reply[1];
+}
+
+// The offerer controls. A host that also claims control rejects a low tiebreaker with
+// 487 and silently drops a high one. Either way the peer waits to check again.
+static void test_answerer_is_controlled(void) {
+    for (int tiebreaker = 0; tiebreaker <= 0xff; tiebreaker += 0xff) {
+        int fd;
+        pc host = answer_over_udp(&fd);
+        assert(check_as_offerer(host, fd, 1, (uint8_t)tiebreaker) == 0x0101);
+        close(fd);
+        bk_webrtc_destroy(host.id);
+    }
+}
+
 // Peers such as Pion drop a packet larger than their MTU, on TCP as well as UDP.
 static void test_dtls_packets_fit_mtu(void) {
     uint64_t peer[2] = {bk_webrtc_create(1, 0, NULL, 0, NULL, 0, 0),
@@ -297,6 +352,7 @@ int main(void) {
     unsetenv("BLOODKIT_TCP_PUBLIC_PORT");
     test_trickle_address_family();
     test_dtls_packets_fit_mtu();
+    test_answerer_is_controlled();
     pc local = create_pc(LOOPBACK, 1);
     reject_bad_requests(local, local.port);
     uint8_t buf[1028];

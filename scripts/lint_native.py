@@ -68,9 +68,15 @@ def lint(sources):
 
     line, step = function(clean[HOST], r'BloodKitDaemon\.step_with_replies')
     before, poll, _ = step.partition('NativeNet.poll_fds(')
-    if not poll or ('letfd=NativeWebRtc.tcp_poll_fd(ps.handle)'
-                    'iffd>=0{fds.push(fd)interest.push(NET_READ)}' not in before):
-        yield HOST, line, 'BK022', 'Wake for publisher TCP input before waiting for timed work'
+    for peer in ('ps', 'ss'):
+        if not poll or (f'letfd=NativeWebRtc.tcp_poll_fd({peer}.handle)'
+                        'iffd>=0{fds.push(fd)interest.push(NET_READ)}' not in before):
+            yield HOST, line, 'BK022', 'Poll both TCP peers for media and acknowledgements before waiting'
+            break
+
+    create = clean[WEBRTC].partition('uint64_t bk_webrtc_create(')[2].partition('\n}')[0]
+    if not create or re.search(r'\bjuice_get_local_description\s*\(\s*s->ice\b', create):
+        yield WEBRTC, 1, 'BK025', 'Let the first offer determine the ICE role before reading the local SDP'
 
     transport = ''.join(clean[WEBRTC].split())
     drive = transport.partition('staticint32_tdrive_dtls_locked(')[2]
