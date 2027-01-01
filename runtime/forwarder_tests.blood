@@ -91,6 +91,30 @@ test "RTP round trip keeps header fields and the playout delay extension" {
     assert marshal_rtp(frame, 5) is .None
 }
 
+test "publisher RTP normalizes only negotiated payload types and preserves the marker" {
+    let frame = media(.Opus, 7, 960, opus_bytes(3))
+    frame.payload_type = 109
+    frame.marker = true
+    frame.playout_delay_min_ms = .Some(100)
+    frame.playout_delay_max_ms = .Some(200)
+    let .Some(raw) = marshal_rtp(frame, 9) else { assert false; return }
+    assert parse_rtp_with_ext_id(raw, 9) is .None
+    let .Some(parsed) = parse_negotiated_rtp(raw, 9, 109, 0) else { assert false; return }
+    assert parsed.codec == .Opus && parsed.payload_type == 111 && parsed.marker
+    assert (parsed.playout_delay_max_ms ?? 0) == 200 && same_bytes(parsed.payload, frame.payload)
+    assert parse_negotiated_rtp(raw, 9, 110, 0) is .None
+
+    raw[1] = 109
+    let .Some(plain) = parse_negotiated_rtp(raw, 9, 109, 0) else { assert false; return }
+    assert plain.payload_type == 111 && !plain.marker
+    raw[1] = 111
+    assert parse_negotiated_rtp(raw, 9, 109, 0) is .None
+    raw[1] = 63
+    assert parse_negotiated_rtp(raw, 9, 109, 0) is .None
+    raw[1] = 0
+    assert parse_negotiated_rtp(raw, 9, 109, 0) is .None
+}
+
 test "RTP parser skips CSRCs, other extensions and padding, and rejects malformed input" {
     // V=2 P X CC=1, PT 63, one CSRC, audio-level element, padding byte, playout delay id 5.
     let raw: [u8; 33] = [

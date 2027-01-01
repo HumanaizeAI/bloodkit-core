@@ -1653,6 +1653,21 @@ priv fn update_participant_profile(mut d: BloodKitDaemon, idx: u64, um: LkUpdate
     }
 }
 
+priv fn set_publisher_payload_types(mut c: ClientConn, offer: SdpAudioOffer) {
+    c.pub_opus_pt = 0
+    c.pub_red_pt = 0
+    for sec in offer.sections {
+        if sec.kind != .Audio || sec.direction == "inactive" || sec.direction == "recvonly" { continue }
+        // The text signaling answer advertises only the canonical PTs.
+        if sec.opus_pt > 0 && (c.proto_mode || sec.opus_pt == opus_payload_type()) {
+            c.pub_opus_pt = sec.opus_pt
+        }
+        if sec.red_pt > 0 && (c.proto_mode || sec.red_pt == red_payload_type()) {
+            c.pub_red_pt = sec.red_pt
+        }
+    }
+}
+
 priv fn handle_rtc_proto_request(mut d: BloodKitDaemon, idx: u64, payload: [u8], now_ms: u64) needs { NativeWebRtc, NativeNet } {
     let .Some(req) = decode_signal_request(payload) else { return }
     match req {
@@ -1673,8 +1688,6 @@ priv fn handle_rtc_proto_request(mut d: BloodKitDaemon, idx: u64, payload: [u8],
             if offer.playout_delay_ext_id > 0 {
                 d.conns[idx].pub_playout_ext_id = offer.playout_delay_ext_id
             }
-            if offer.opus_pt > 0 { d.conns[idx].pub_opus_pt = offer.opus_pt }
-            if offer.supports_red && offer.red_pt > 0 { d.conns[idx].pub_red_pt = offer.red_pt }
 
             let .Some(fp) = ps.local_fingerprint() else { return }
             let .Some(ice_desc) = ps.ice_local_sdp() else { return }
@@ -1695,6 +1708,7 @@ priv fn handle_rtc_proto_request(mut d: BloodKitDaemon, idx: u64, payload: [u8],
                 d.conns[idx].pub_tcp_port,
                 d.conns[idx].pub_sdp_ver,
             )
+            set_publisher_payload_types(mut d.conns[idx], offer)
             let _ = send_signal_response(mut d.conns[idx], .Answer(LkSessionDescription {
                 sdp_type: "answer",
                 sdp: answer_sdp,
@@ -2014,6 +2028,7 @@ priv fn handle_ws_text_signal(mut d: BloodKitDaemon, idx: u64, payload: [u8]) ne
             if d.host.webrtc_sessions_active > 0 { d.host.webrtc_sessions_active -= 1 }
         }
         d.conns[idx].pub_rtc = .Some(sess)
+        set_publisher_payload_types(mut d.conns[idx], offer)
         d.host.webrtc_sessions_active += 1
         let _ = send_text(mut d.conns[idx], "{\"ok\":true,\"kind\":\"sdp_answer\",\"sdp\":${std.json.encode(answer)}}")
     } else if sig.kind == "update_metadata" {
@@ -2353,18 +2368,10 @@ priv fn pump_webrtc_and_agents(mut d: BloodKitDaemon, now_ms: u64) needs { Nativ
                 d.host.srtp_packets_unprotected += 1
                 rtp_budget += 1
                 if !may_send_rtp(d.conns[i]) { continue }
-                let .Some(parsed) = parse_rtp_with_ext_id(raw_rtp.view_of(), d.conns[i].pub_playout_ext_id) else {
-                    continue
-                }
-                let frame = parsed
-                // Normalize negotiated dynamic RED/Opus payload types to canonical 63/111 for ForwarderRegistry
-                if d.conns[i].pub_red_pt > 0 && frame.payload_type == d.conns[i].pub_red_pt {
-                    frame.payload_type = red_payload_type()
-                    frame.codec = .Red
-                } else if d.conns[i].pub_opus_pt > 0 && frame.payload_type == d.conns[i].pub_opus_pt {
-                    frame.payload_type = opus_payload_type()
-                    frame.codec = .Opus
-                }
+                let .Some(frame) = parse_negotiated_rtp(
+                    raw_rtp.view_of(), d.conns[i].pub_playout_ext_id,
+                    d.conns[i].pub_opus_pt, d.conns[i].pub_red_pt,
+                ) else { continue }
                 let missing = d.conns[i].pub_rtcp.observe_rtp(frame.ssrc, frame.sequence_number)
                 if !missing.is_empty() {
                     let rtcp_out = d.conns[i].pub_rtcp.build_rr_and_nack(frame.ssrc, missing)
@@ -2742,8 +2749,8 @@ pub fn BloodKitDaemon.step_with_replies(mut d: BloodKitDaemon, poll_timeout_ms: 
                 pub_sdp_ver: 1u64,
                 pub_remote_ufrag: "",
                 pub_playout_ext_id: 0u8,
-                pub_opus_pt: 111u8,
-                pub_red_pt: 63u8,
+                pub_opus_pt: 0u8,
+                pub_red_pt: 0u8,
                 pub_rtcp: RtcpTracker.new(0x424B0001u32),
                 sub_rtc: .None,
                 sub_tcp_port: 0u16,
