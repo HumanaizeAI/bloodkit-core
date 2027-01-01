@@ -7,6 +7,7 @@
 #define _GNU_SOURCE
 #undef NDEBUG
 #include <assert.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
@@ -143,6 +144,46 @@ static void end_race(pthread_t timer) {
     gated = 0;
 }
 
+static int readable(int fd) {
+    struct pollfd p = {fd, POLLIN, 0};
+    assert(poll(&p, 1, 0) >= 0 && !(p.revents & ~POLLIN));
+    return !!p.revents;
+}
+
+static void media_wake(uint64_t a, uint64_t b) {
+    uint8_t rtp[] = {128, 111, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 42};
+    uint8_t rr[] = {128, 201, 0, 1, 0, 0, 0, 1};
+    uint8_t out[BK_MAX_PKT];
+    assert(bk_webrtc_send_rtp(a, rtp, sizeof(rtp)) && move_packets(a, b));
+    int fd = bk_webrtc_dc_poll_fd(b); // First packet raced registration.
+    assert(fd >= 0 && readable(fd));
+    assert(bk_webrtc_recv_rtp(b, out, sizeof(out)) == sizeof(rtp) && !readable(fd));
+    assert(!bk_webrtc_feed_datagram(b, rtp, sizeof(rtp)) && !readable(fd));
+
+    for (int i = 0; i < 2; i++) {
+        assert(bk_webrtc_send_rtcp(a, rr, sizeof(rr)) && move_packets(a, b) && readable(fd));
+        rtp[3]++;
+        assert(bk_webrtc_send_rtp(a, rtp, sizeof(rtp)) && move_packets(a, b));
+        assert(bk_webrtc_recv_rtcp(b, out, sizeof(out)) == sizeof(rr) && readable(fd));
+        send_message(a, "data");
+        settle(a, b);
+        if (i) expect_message(b, "data");
+        assert(readable(fd));
+        assert(bk_webrtc_recv_rtp(b, out, sizeof(out)) == sizeof(rtp) && readable(fd) == !i);
+        if (!i) expect_message(b, "data");
+        assert(!readable(fd));
+    }
+    // An unserviced burst must not keep poll hot or change the FIFO.
+    for (int i = 0; i < 65; i++) {
+        rtp[3]++;
+        assert(bk_webrtc_send_rtp(a, rtp, sizeof(rtp)) && move_packets(a, b));
+    }
+    assert(readable(fd) && bk_webrtc_poll_transport(b) && !readable(fd));
+    assert(!bk_webrtc_recv_rtp(b, out, 1) && !readable(fd));
+    for (int i = 64; i >= 0; i--)
+        assert(bk_webrtc_recv_rtp(b, out, sizeof(out)) == sizeof(rtp) && out[3] == rtp[3] - i);
+}
+
 int main(void) {
     signal(SIGALRM, deadlocked);
     alarm(10); // only bounds a deadlock; no result depends on it
@@ -186,8 +227,10 @@ int main(void) {
     expect_message(b, "again");
     settle(a, b);
 
+    media_wake(a, b);
     bk_webrtc_destroy(a);
     bk_webrtc_destroy(b);
+    assert(bk_webrtc_dc_poll_fd(b) < 0);
     puts("dc_lock: ok");
     return 0;
 }

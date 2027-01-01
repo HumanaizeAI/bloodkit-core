@@ -55,6 +55,7 @@ typedef struct bk_pkt_queue {
     uint32_t head;
     uint32_t tail;
     uint32_t count;
+    uint8_t pending; // Unacknowledged wake for an inbound media burst.
 } bk_pkt_queue;
 
 typedef struct bk_dc_slot {
@@ -65,7 +66,6 @@ typedef struct bk_dc_slot {
 
 typedef struct bk_dc_queue {
     bk_dc_slot *slots;
-    int wake[2]; // Publisher only. Both ends live under the session lock.
     uint32_t head;
     uint32_t tail;
     uint32_t count;
@@ -197,6 +197,8 @@ typedef struct bk_webrtc_session {
     bk_pkt_queue inbound_rtp;
     bk_pkt_queue inbound_rtcp;
     bk_dc_queue inbound_dc;
+    int wake[2];
+    uint8_t signaled;
 } bk_webrtc_session;
 
 static pthread_once_t g_init_once = PTHREAD_ONCE_INIT;
@@ -307,13 +309,6 @@ static int dc_queue_evict_lossy(bk_dc_queue *q) {
     return 1;
 }
 
-// Keep one byte readable until the last message leaves, even across pump budgets.
-// Both operations are nonblocking. The normal transport timeout remains the fallback.
-static void dc_notify(bk_dc_queue *q) {
-    if (q->wake[1] < 0) return;
-    while (write(q->wake[1], "x", 1) < 0 && errno == EINTR) {}
-}
-
 static int dc_queue_push(bk_dc_queue *q, uint8_t reliable, const uint8_t *data, size_t len) {
     if (len == 0 || len > BK_DC_MAX_MSG || q->lost) return 0;
     if (!q->slots) {
@@ -329,7 +324,6 @@ static int dc_queue_push(bk_dc_queue *q, uint8_t reliable, const uint8_t *data, 
     memcpy(s->data, data, len);
     q->tail = (q->tail + 1) % BK_DC_QUEUE_CAP;
     q->count++;
-    if (q->count == 1) dc_notify(q);
     return 1;
 }
 
@@ -342,10 +336,6 @@ static int32_t dc_queue_pop(bk_dc_queue *q, uint8_t *out, size_t out_len, uint8_
     int32_t n = (int32_t)s->len;
     q->head = (q->head + 1) % BK_DC_QUEUE_CAP;
     q->count--;
-    if (!q->count && q->wake[0] >= 0) {
-        char token;
-        while (read(q->wake[0], &token, 1) < 0 && errno == EINTR) {}
-    }
     return n;
 }
 
@@ -358,6 +348,45 @@ static int set_fd_nonblock(int fd) {
     if (setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one))) return 0;
 #endif
     return 1;
+}
+
+// One byte under mu. DC stays readable until drained. Media announces each
+// nonempty burst once, even if a receiver is absent or its buffer is too small.
+static void sync_wake_locked(bk_webrtc_session *s) {
+    int ready = s->inbound_dc.count || s->inbound_rtp.pending || s->inbound_rtcp.pending;
+    if (!s->in_use || s->wake[0] < 0 || ready == s->signaled) return;
+    char byte = 1;
+    ssize_t n;
+    do {
+        n = ready ? send(s->wake[1], &byte, 1, 0) : recv(s->wake[0], &byte, 1, 0);
+    } while (n < 0 && errno == EINTR);
+    if (n == 1) s->signaled = ready;
+}
+
+static int push_media_locked(bk_webrtc_session *s, bk_pkt_queue *q, const uint8_t *buf, size_t len) {
+    if (!queue_push(q, buf, len)) return 0;
+    if (q->count == 1) q->pending = 1;
+    sync_wake_locked(s);
+    return 1;
+}
+
+// Borrowed until destroy. The host polls this fd without reading or closing it.
+int32_t bk_webrtc_dc_poll_fd(uint64_t handle) {
+    bk_webrtc_session *s = acquire_session(handle);
+    if (!s) return -1;
+    pthread_mutex_lock(&s->mu);
+    int *pair = s->wake;
+    if (s->in_use && pair[0] < 0 && socketpair(AF_UNIX, SOCK_DGRAM, 0, pair) == 0 &&
+        (!set_fd_nonblock(pair[0]) || !set_fd_nonblock(pair[1]))) {
+        close(pair[0]);
+        close(pair[1]);
+        pair[0] = -1;
+    }
+    sync_wake_locked(s);
+    int fd = s->in_use ? s->wake[0] : -1;
+    pthread_mutex_unlock(&s->mu);
+    release_session(s);
+    return fd;
 }
 
 static uint64_t monotonic_ms(void) {
@@ -874,6 +903,7 @@ static int usrsctp_recv_cb(struct socket *sock, union sctp_sockstore addr, void 
         } else if (dc_queue_push(&s->inbound_dc, is_rel, bytes, datalen)) {
             s->stat_dc_received++;
         }
+        sync_wake_locked(s);
     }
 
     pthread_mutex_unlock(&s->mu);
@@ -1147,13 +1177,13 @@ static int handle_datagram_locked(bk_webrtc_session *s, const uint8_t *data, siz
                 return 0;
             }
             s->stat_rtcp_unprotected++;
-            return queue_push(&s->inbound_rtcp, buf, (size_t)pkt_len);
+            return push_media_locked(s, &s->inbound_rtcp, buf, (size_t)pkt_len);
         }
         if (srtp_unprotect(s->srtp_in, buf, &pkt_len) != srtp_err_status_ok) {
             return 0;
         }
         s->stat_unprotected++;
-        return queue_push(&s->inbound_rtp, buf, (size_t)pkt_len);
+        return push_media_locked(s, &s->inbound_rtp, buf, (size_t)pkt_len);
     }
     return 0;
 }
@@ -1246,10 +1276,10 @@ uint64_t bk_webrtc_create(uint8_t is_client, uint8_t use_ice,
     pthread_mutex_init(&s->mu, &attr);
     pthread_mutexattr_destroy(&attr);
 
-    s->inbound_dc.wake[0] = s->inbound_dc.wake[1] = -1;
     s->is_client = is_client ? 1 : 0;
     s->use_ice = use_ice ? 1 : 0;
     s->tcp.fd = -1;
+    s->wake[0] = -1;
     s->sctp_out_tail = &s->sctp_out;
 
     EVP_PKEY *pkey = NULL;
@@ -1630,28 +1660,6 @@ int32_t bk_webrtc_enable_sctp(uint64_t handle, uint16_t local_port, uint16_t rem
     return 1;
 }
 
-int32_t bk_webrtc_dc_poll_fd(uint64_t handle) {
-    bk_webrtc_session *s = acquire_session(handle);
-    if (!s) return -1;
-    pthread_mutex_lock(&s->mu);
-    bk_dc_queue *q = &s->inbound_dc;
-    int pair[2];
-    if (s->in_use && q->wake[0] < 0 && socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0) {
-        if (set_fd_nonblock(pair[0]) && set_fd_nonblock(pair[1])) {
-            q->wake[0] = pair[0];
-            q->wake[1] = pair[1];
-            if (q->count) dc_notify(q);
-        } else {
-            close(pair[0]);
-            close(pair[1]);
-        }
-    }
-    int fd = s->in_use ? q->wake[0] : -1;
-    pthread_mutex_unlock(&s->mu);
-    release_session(s);
-    return fd;
-}
-
 int32_t bk_webrtc_open_datachannel(uint64_t handle,
                                    const uint8_t *label_ptr, size_t label_len,
                                    uint8_t reliable) {
@@ -1684,6 +1692,9 @@ int32_t bk_webrtc_poll_transport(uint64_t handle) {
     if (!s) return 0;
     pthread_mutex_lock(&s->mu);
 
+    // The host services both media queues this turn, subject to its budgets.
+    s->inbound_rtp.pending = s->inbound_rtcp.pending = 0;
+    sync_wake_locked(s);
     poll_listener_locked(s);
     if (s->ice_tcp_active && !flush_tcp_locked(s)) disconnect_tcp_locked(s);
     if (s->ice_tcp_active) {
@@ -1757,6 +1768,11 @@ void bk_webrtc_destroy(uint64_t handle) {
 
     pthread_mutex_lock(&s->mu);
     s->in_use = 0;
+    if (s->wake[0] >= 0) {
+        close(s->wake[1]);
+        close(s->wake[0]);
+        s->wake[0] = -1;
+    }
     unregister_tcp_locked(s);
     if (s->sctp_sock) {
         usrsctp_close(s->sctp_sock);
@@ -1790,10 +1806,6 @@ void bk_webrtc_destroy(uint64_t handle) {
         s->ssl_ctx = NULL;
     }
     flush_sctp_out_locked(s); // only frees: in_use is 0
-    if (s->inbound_dc.wake[0] >= 0) {
-        close(s->inbound_dc.wake[0]);
-        close(s->inbound_dc.wake[1]);
-    }
     free(s->inbound_dc.slots);
     s->inbound_dc.slots = NULL;
     pthread_mutex_unlock(&s->mu);
@@ -1980,6 +1992,8 @@ int32_t bk_webrtc_recv_rtp(uint64_t handle, uint8_t *out_ptr, size_t out_len) {
     if (!s || !out_ptr) return 0;
     pthread_mutex_lock(&s->mu);
     int32_t n = queue_pop(&s->inbound_rtp, out_ptr, out_len);
+    s->inbound_rtp.pending = 0;
+    sync_wake_locked(s);
     pthread_mutex_unlock(&s->mu);
     return n;
 }
@@ -2010,6 +2024,8 @@ int32_t bk_webrtc_recv_rtcp(uint64_t handle, uint8_t *out_ptr, size_t out_len) {
     if (!s || !out_ptr) return 0;
     pthread_mutex_lock(&s->mu);
     int32_t n = queue_pop(&s->inbound_rtcp, out_ptr, out_len);
+    s->inbound_rtcp.pending = 0;
+    sync_wake_locked(s);
     pthread_mutex_unlock(&s->mu);
     return n;
 }
@@ -2056,6 +2072,7 @@ int32_t bk_webrtc_recv_dc(uint64_t handle, uint8_t *out_ptr, size_t out_len, uin
     if (!s || !out_ptr) return 0;
     pthread_mutex_lock(&s->mu);
     int32_t n = dc_queue_pop(&s->inbound_dc, out_ptr, out_len, out_reliable);
+    sync_wake_locked(s);
     pthread_mutex_unlock(&s->mu);
     return n;
 }
