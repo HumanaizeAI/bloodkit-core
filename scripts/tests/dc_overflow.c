@@ -1,8 +1,9 @@
 // Offline test of the inbound DataChannel queue at its limit. It includes the runtime
-// source so synthetic SCTP messages reach the real receive callback, with no peer,
-// socket, timer or clock.
+// source so synthetic SCTP messages reach the real receive callback with no
+// external peer, timer or clock.
 #include <assert.h>
 #include <stdio.h>
+#include <poll.h>
 #include "bk_webrtc.c"
 
 #define RELIABLE 2
@@ -60,7 +61,73 @@ static void fragment(bk_webrtc_session *s, uint16_t sid, size_t len, int flags) 
     usrsctp_recv_cb(NULL, addr, data, len, rcv, flags, (void *)(uintptr_t)s->handle);
 }
 
+static int readable(int fd) {
+    struct pollfd p = {.fd = fd, .events = POLLIN};
+    int n = poll(&p, 1, 0);
+    assert(n >= 0 && (n == 0 || p.revents == POLLIN));
+    return n;
+}
+
+static void check_tcp_wakeup(void) {
+    bk_webrtc_session *s = opened();
+    int pair[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+    assert(set_fd_nonblock(pair[0]));
+    s->tcp.fd = pair[0];
+    s->ice_tcp_active = 1;
+    assert(bk_webrtc_tcp_poll_fd(s->handle) == -1);
+    s->dtls_ready = 1;
+    int fd = bk_webrtc_tcp_poll_fd(s->handle);
+    assert(fd >= 0 && !readable(fd));
+    const uint8_t frame[2] = {0, 0}; // RFC 4571 null frame
+    assert(write(pair[1], frame, sizeof(frame)) == sizeof(frame));
+    assert(readable(fd) && "TCP input must wake the host before it polls the transport");
+    assert(bk_webrtc_poll_transport(s->handle));
+    assert(!readable(fd));
+    close(pair[1]);
+    assert(bk_webrtc_poll_transport(s->handle));
+    assert(!s->ice_tcp_active);
+    assert(bk_webrtc_tcp_poll_fd(s->handle) == -1);
+    bk_webrtc_destroy(s->handle);
+}
+
+static void check_wakeup(void) {
+    bk_webrtc_session *s = opened();
+    int fd = bk_webrtc_dc_poll_fd(s->handle);
+    assert(fd >= 0 && !readable(fd));
+    fragment(s, RELIABLE, 1, 0);
+    assert(!readable(fd));
+    fragment(s, RELIABLE, 1, MSG_EOR);
+    assert(readable(fd));
+    expect(s, 1, 0, 1);
+    assert(!readable(fd));
+
+    // One message remains after the daemon's per-publisher budget.
+    receive(s, LOSSY, 0, 65);
+    assert(readable(fd));
+    expect(s, 0, 0, 64);
+    assert(readable(fd));
+    expect(s, 0, 64, 65);
+    assert(!readable(fd));
+    receive(s, RELIABLE, 0, 1);
+    assert(readable(fd));
+    bk_webrtc_destroy(s->handle);
+    assert(fcntl(fd, F_GETFD) == -1 && errno == EBADF);
+
+    // Registration after the callback must also see data already waiting.
+    s = opened();
+    receive(s, RELIABLE, 0, 1);
+    fd = bk_webrtc_dc_poll_fd(s->handle);
+    assert(fd >= 0 && readable(fd));
+    assert(bk_webrtc_dc_poll_fd(s->handle) == fd);
+    expect(s, 1, 0, 1);
+    assert(!readable(fd));
+    bk_webrtc_destroy(s->handle);
+}
+
 int main(void) {
+    check_tcp_wakeup();
+    check_wakeup();
     // Never deliver the trailing bytes of an oversized partial message as a new one.
     for (int reliable = 0; reliable <= 1; ++reliable) {
         bk_webrtc_session *partial = opened();

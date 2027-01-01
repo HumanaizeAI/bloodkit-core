@@ -15,6 +15,8 @@ pub shareable extern service NativeWebRtc {
     fn add_turn(handle: u64, host: [u8], port: u16, user: [u8], pass: [u8]) -> i32 = "bk_webrtc_add_turn"
     fn enable_ice_tcp(handle: u64, bind_addr: [u8], port: u16) -> u16 = "bk_webrtc_enable_ice_tcp"
     fn enable_sctp(handle: u64, local_port: u16, remote_port: u16) -> i32 = "bk_webrtc_enable_sctp"
+    fn tcp_poll_fd(handle: u64) -> i32 = "bk_webrtc_tcp_poll_fd"
+    fn dc_poll_fd(handle: u64) -> i32 = "bk_webrtc_dc_poll_fd"
     fn open_datachannel(handle: u64, label: [u8], reliable: u8) -> i32 = "bk_webrtc_open_datachannel"
     fn poll_transport(handle: u64) -> i32 = "bk_webrtc_poll_transport"
     fn destroy(handle: u64) = "bk_webrtc_destroy"
@@ -56,6 +58,11 @@ pub struct WebRtcStats {
 @derive(Copy)
 pub struct WebRtcSession {
     pub handle: u64,
+    pub dc_poll_fd: i32 = -1,
+}
+
+fn WebRtcSession.with_dc_wakeup(s: WebRtcSession) -> WebRtcSession needs { NativeWebRtc } {
+    WebRtcSession { handle: s.handle, dc_poll_fd: NativeWebRtc.dc_poll_fd(s.handle) }
 }
 
 pub fn webrtc_create_mem(is_client: bool) -> Option<WebRtcSession> needs { NativeWebRtc } {

@@ -11,7 +11,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -54,6 +56,7 @@ typedef struct bk_pkt_queue {
     uint32_t head;
     uint32_t tail;
     uint32_t count;
+    uint8_t pending; // Unacknowledged wake for an inbound media burst.
 } bk_pkt_queue;
 
 typedef struct bk_dc_slot {
@@ -129,11 +132,12 @@ static bk_tcp_listener *g_shared_listener;
 typedef struct bk_webrtc_session {
     uint64_t handle;
     pthread_mutex_t mu;
-    uint32_t refs; // guarded by g_table_mu: one for the table, one per SCTP receive callback
+    uint32_t refs; // guarded by g_table_mu: one for the table, one per acquire_session
     int in_use;
     uint8_t is_client;
     uint8_t use_ice;
     uint8_t dtls_ready;
+    uint8_t dtls_read_blocked;
     uint8_t fp_verified;
     uint8_t has_remote_fp;
     uint8_t remote_fp[32];
@@ -156,6 +160,8 @@ typedef struct bk_webrtc_session {
 
     juice_agent_t *ice;
     int ice_state;
+    _Atomic int direct_ipv4;
+    bk_pkt_slot early_hello;
 
     // Passive ICE-TCP (RFC 6544 + RFC 4571)
     bk_tcp_proxy proxy;
@@ -193,11 +199,13 @@ typedef struct bk_webrtc_session {
     bk_pkt_queue inbound_rtp;
     bk_pkt_queue inbound_rtcp;
     bk_dc_queue inbound_dc;
+    int wake[2];
+    uint8_t signaled;
 } bk_webrtc_session;
 
 static pthread_once_t g_init_once = PTHREAD_ONCE_INIT;
+static pthread_once_t g_sctp_once = PTHREAD_ONCE_INIT;
 static int g_srtp_ok = 0;
-static int g_usrsctp_ok = 0;
 // Lock order is session, then libusrsctp's own locks, then the table. Never call
 // out or take another lock under the table lock.
 static pthread_mutex_t g_table_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -213,10 +221,13 @@ static int usrsctp_recv_cb(struct socket *sock, union sctp_sockstore addr, void 
 static void bk_global_init(void) {
     juice_set_log_level(JUICE_LOG_LEVEL_NONE);
     g_srtp_ok = (srtp_init() == srtp_err_status_ok) ? 1 : 0;
+}
+
+// usrsctp_init starts timer threads even without an association.
+static void bk_sctp_init(void) {
     usrsctp_init(0, usrsctp_conn_output_cb, NULL);
     usrsctp_sysctl_set_sctp_ecn_enable(0);
     usrsctp_sysctl_set_sctp_nrsack_enable(0);
-    g_usrsctp_ok = 1;
 }
 
 static bk_webrtc_session *find_session_table_locked(uint64_t handle) {
@@ -339,6 +350,45 @@ static int set_fd_nonblock(int fd) {
     if (setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one))) return 0;
 #endif
     return 1;
+}
+
+// One byte under mu. DC stays readable until drained. Media announces each
+// nonempty burst once, even if a receiver is absent or its buffer is too small.
+static void sync_wake_locked(bk_webrtc_session *s) {
+    int ready = s->inbound_dc.count || s->inbound_rtp.pending || s->inbound_rtcp.pending;
+    if (!s->in_use || s->wake[0] < 0 || ready == s->signaled) return;
+    char byte = 1;
+    ssize_t n;
+    do {
+        n = ready ? send(s->wake[1], &byte, 1, 0) : recv(s->wake[0], &byte, 1, 0);
+    } while (n < 0 && errno == EINTR);
+    if (n == 1) s->signaled = ready;
+}
+
+static int push_media_locked(bk_webrtc_session *s, bk_pkt_queue *q, const uint8_t *buf, size_t len) {
+    if (!queue_push(q, buf, len)) return 0;
+    if (q->count == 1) q->pending = 1;
+    sync_wake_locked(s);
+    return 1;
+}
+
+// Borrowed until destroy. The host polls this fd without reading or closing it.
+int32_t bk_webrtc_dc_poll_fd(uint64_t handle) {
+    bk_webrtc_session *s = acquire_session(handle);
+    if (!s) return -1;
+    pthread_mutex_lock(&s->mu);
+    int *pair = s->wake;
+    if (s->in_use && pair[0] < 0 && socketpair(AF_UNIX, SOCK_DGRAM, 0, pair) == 0 &&
+        (!set_fd_nonblock(pair[0]) || !set_fd_nonblock(pair[1]))) {
+        close(pair[0]);
+        close(pair[1]);
+        pair[0] = -1;
+    }
+    sync_wake_locked(s);
+    int fd = s->in_use ? s->wake[0] : -1;
+    pthread_mutex_unlock(&s->mu);
+    release_session(s);
+    return fd;
 }
 
 static uint64_t monotonic_ms(void) {
@@ -656,6 +706,15 @@ static void flush_dtls_wbio_locked(bk_webrtc_session *s) {
     }
 }
 
+// OpenSSL writes one datagram at a time, but a memory BIO joins them. Send the
+// previous one first so a long flight never exceeds the MTU given to SSL_set_mtu.
+static long keep_dtls_datagrams(BIO *bio, int op, const char *data, size_t len, int argi,
+                                long argl, int ret, size_t *processed) {
+    (void)data, (void)len, (void)argi, (void)argl, (void)processed;
+    if (op == BIO_CB_WRITE) flush_dtls_wbio_locked((bk_webrtc_session *)BIO_get_callback_arg(bio));
+    return ret;
+}
+
 // Encrypts and sends what usrsctp_conn_output_cb queued. Call it after entering
 // libusrsctp with the session lock; poll_transport picks up timer packets.
 static void flush_sctp_out_locked(bk_webrtc_session *s) {
@@ -667,6 +726,7 @@ static void flush_sctp_out_locked(bk_webrtc_session *s) {
     while (pkt) {
         bk_sctp_pkt *next = pkt->next;
         if (s->in_use && s->dtls_ready && s->ssl) {
+            s->dtls_read_blocked = 0;
             SSL_write(s->ssl, pkt->data, (int)pkt->len);
             flush_dtls_wbio_locked(s);
         }
@@ -808,6 +868,7 @@ static int usrsctp_recv_cb(struct socket *sock, union sctp_sockstore addr, void 
     uint32_t ppid = ntohl(rcv.rcv_ppid);
     uint16_t sid = rcv.rcv_sid;
     const uint8_t *bytes = (const uint8_t *)data;
+    // OPEN binds the channel. An ACK only confirms it, since an unused SID can also be zero.
     if (s->lossy_open && sid == s->lossy_sid) s->lossy_answered = 1;
 
     if (ppid == BK_PPID_DCEP) {
@@ -833,9 +894,6 @@ static int usrsctp_recv_cb(struct socket *sock, union sctp_sockstore addr, void 
             s->sctp_connected = 1;
             sctp_send_raw_locked(s, sid, BK_PPID_DCEP, 0, 0, &ack, 1);
             flush_pending_dcs_locked(s);
-        } else if (datalen >= 1 && bytes[0] == BK_DCEP_ACK) {
-            if (sid == s->reliable_sid) s->reliable_open = 1;
-            if (sid == s->lossy_sid) s->lossy_open = 1;
         }
     } else if (ppid == BK_PPID_BINARY || ppid == BK_PPID_STRING) {
         uint8_t is_rel = (s->reliable_open && sid == s->reliable_sid) ? 1 : 0;
@@ -857,6 +915,7 @@ static int usrsctp_recv_cb(struct socket *sock, union sctp_sockstore addr, void 
         } else if (dc_queue_push(&s->inbound_dc, is_rel, bytes, datalen)) {
             s->stat_dc_received++;
         }
+        sync_wake_locked(s);
     }
 
     pthread_mutex_unlock(&s->mu);
@@ -866,7 +925,7 @@ static int usrsctp_recv_cb(struct socket *sock, union sctp_sockstore addr, void 
 }
 
 static int start_sctp_locked(bk_webrtc_session *s) {
-    if (!g_usrsctp_ok || s->sctp_started || !s->dtls_ready) return 0;
+    if (!s->sctp_enabled || s->sctp_started || !s->dtls_ready) return 0;
     void *addr_key = (void *)(uintptr_t)s->handle;
     usrsctp_register_address(addr_key);
 
@@ -1064,10 +1123,18 @@ static int setup_srtp_from_dtls_locked(bk_webrtc_session *s) {
 
 static void drain_dtls_appdata_locked(bk_webrtc_session *s) {
     if (!s->dtls_ready || !s->ssl) return;
+    // A drained memory BIO with no DTLS timer needs new input or an SSL_write.
+    // Still flush output below, including packets queued by SCTP timers.
     uint8_t app_buf[BK_MAX_PKT];
-    for (;;) {
+    while (!s->dtls_read_blocked) {
         int n = SSL_read(s->ssl, app_buf, sizeof(app_buf));
-        if (n <= 0) break;
+        if (n <= 0) {
+            struct timeval timeout;
+            s->dtls_read_blocked = SSL_get_error(s->ssl, n) == SSL_ERROR_WANT_READ &&
+                SSL_is_init_finished(s->ssl) && !SSL_has_pending(s->ssl) &&
+                !BIO_ctrl_pending(s->rbio) && !DTLSv1_get_timeout(s->ssl, &timeout);
+            break;
+        }
         if (s->sctp_enabled) {
             if (!s->sctp_started) {
                 start_sctp_locked(s);
@@ -1081,6 +1148,12 @@ static void drain_dtls_appdata_locked(bk_webrtc_session *s) {
     flush_dtls_wbio_locked(s);
 }
 
+static int waiting_for_client_route(const bk_webrtc_session *s) {
+    if (!s->is_client || !s->use_ice || s->ice_tcp_active) return 0;
+    return s->proxy.listen_port ||
+           (s->ice_state != JUICE_STATE_CONNECTED && s->ice_state != JUICE_STATE_COMPLETED);
+}
+
 static int32_t drive_dtls_locked(bk_webrtc_session *s) {
     if (s->dtls_ready) {
         if (s->sctp_enabled && !s->sctp_started) {
@@ -1090,6 +1163,8 @@ static int32_t drive_dtls_locked(bk_webrtc_session *s) {
         flush_pending_dcs_locked(s);
         return 2;
     }
+    // Starting before ICE selects a route loses the ClientHello and waits for a retry.
+    if (waiting_for_client_route(s)) return 1;
     int r = SSL_do_handshake(s->ssl);
     flush_dtls_wbio_locked(s);
     if (r == 1 || SSL_is_init_finished(s->ssl)) {
@@ -1111,7 +1186,9 @@ static int handle_datagram_locked(bk_webrtc_session *s, const uint8_t *data, siz
     // 20..63   -> DTLS (handshake + SCTP application data)
     // 128..191 -> RTP / RTCP
     if (first >= 20 && first <= 63) {
+        if (!s->dtls_ready && waiting_for_client_route(s)) return 0;
         if (BIO_write(s->rbio, data, (int)len) <= 0) return 0;
+        s->dtls_read_blocked = 0;
         if (s->dtls_ready) {
             drain_dtls_appdata_locked(s);
             return 1;
@@ -1130,13 +1207,13 @@ static int handle_datagram_locked(bk_webrtc_session *s, const uint8_t *data, siz
                 return 0;
             }
             s->stat_rtcp_unprotected++;
-            return queue_push(&s->inbound_rtcp, buf, (size_t)pkt_len);
+            return push_media_locked(s, &s->inbound_rtcp, buf, (size_t)pkt_len);
         }
         if (srtp_unprotect(s->srtp_in, buf, &pkt_len) != srtp_err_status_ok) {
             return 0;
         }
         s->stat_unprotected++;
-        return queue_push(&s->inbound_rtp, buf, (size_t)pkt_len);
+        return push_media_locked(s, &s->inbound_rtp, buf, (size_t)pkt_len);
     }
     return 0;
 }
@@ -1146,8 +1223,18 @@ static void on_ice_state(juice_agent_t *agent, juice_state_t state, void *user_p
     bk_webrtc_session *s = (bk_webrtc_session *)user_ptr;
     pthread_mutex_lock(&s->mu);
     s->ice_state = (int)state;
-    if ((state == JUICE_STATE_CONNECTED || state == JUICE_STATE_COMPLETED) && s->is_client && !s->dtls_ready) {
-        drive_dtls_locked(s);
+    if (state == JUICE_STATE_CONNECTED || state == JUICE_STATE_COMPLETED) {
+        size_t len = s->early_hello.len;
+        s->early_hello.len = 0;
+        if (s->in_use && !s->dtls_ready) {
+            if (s->is_client) {
+                drive_dtls_locked(s);
+            } else if (len && !s->ice_tcp_active && !s->proxy.listen_port) {
+                handle_datagram_locked(s, s->early_hello.data, len);
+            }
+        }
+    } else if (state == JUICE_STATE_FAILED || state == JUICE_STATE_DISCONNECTED) {
+        s->early_hello.len = 0;
     }
     pthread_mutex_unlock(&s->mu);
 }
@@ -1168,12 +1255,24 @@ static void on_ice_recv(juice_agent_t *agent, const char *data, size_t size, voi
     if (!s->proxy.listen_port) {
         // libjuice may deliver datagrams before its checks succeed. An earlier
         // TCP check can yield to UDP only during setup on a connected ICE path.
-        if (s->ice_tcp_active && !s->dtls_ready &&
-            (s->ice_state == JUICE_STATE_CONNECTED || s->ice_state == JUICE_STATE_COMPLETED) &&
+        int connected = s->ice_state == JUICE_STATE_CONNECTED || s->ice_state == JUICE_STATE_COMPLETED;
+        if (s->ice_tcp_active && !s->dtls_ready && connected &&
             size > 13 && size <= BK_MAX_PKT && data[0] == SSL3_RT_HANDSHAKE) {
             disconnect_tcp_locked(s);
         }
-        if (!s->ice_tcp_active) handle_datagram_locked(s, (const uint8_t *)data, size);
+        // Without a selected pair libjuice can silently drop the server flight.
+        // Keep one ClientHello outside OpenSSL until we can send the reply.
+        if (!s->ice_tcp_active && !connected && !s->is_client && !s->dtls_ready) {
+            if (!s->early_hello.len &&
+                (s->ice_state == JUICE_STATE_GATHERING || s->ice_state == JUICE_STATE_CONNECTING) &&
+                size > DTLS1_RT_HEADER_LENGTH + DTLS1_HM_HEADER_LENGTH && size <= BK_MAX_PKT &&
+                data[0] == SSL3_RT_HANDSHAKE && data[DTLS1_RT_HEADER_LENGTH] == SSL3_MT_CLIENT_HELLO) {
+                memcpy(s->early_hello.data, data, size);
+                s->early_hello.len = (uint16_t)size;
+            }
+        } else if (!s->ice_tcp_active) {
+            handle_datagram_locked(s, (const uint8_t *)data, size);
+        }
     }
     pthread_mutex_unlock(&s->mu);
 }
@@ -1210,6 +1309,7 @@ uint64_t bk_webrtc_create(uint8_t is_client, uint8_t use_ice,
     s->is_client = is_client ? 1 : 0;
     s->use_ice = use_ice ? 1 : 0;
     s->tcp.fd = -1;
+    s->wake[0] = -1;
     s->sctp_out_tail = &s->sctp_out;
 
     EVP_PKEY *pkey = NULL;
@@ -1253,6 +1353,8 @@ uint64_t bk_webrtc_create(uint8_t is_client, uint8_t use_ice,
     }
     BIO_set_mem_eof_return(s->rbio, -1);
     BIO_set_mem_eof_return(s->wbio, -1);
+    BIO_set_callback_arg(s->wbio, (char *)s);
+    BIO_set_callback_ex(s->wbio, keep_dtls_datagrams);
     SSL_set_bio(s->ssl, s->rbio, s->wbio);
     SSL_set_options(s->ssl, SSL_OP_NO_QUERY_MTU);
     SSL_set_mtu(s->ssl, 1200);
@@ -1269,6 +1371,8 @@ uint64_t bk_webrtc_create(uint8_t is_client, uint8_t use_ice,
         memset(&cfg, 0, sizeof(cfg));
         cfg.concurrency_mode = JUICE_CONCURRENCY_MODE_POLL;
         cfg.bind_address = s->proxy.listen_port ? NULL : bind_c;
+        struct in_addr bind_ip;
+        s->direct_ipv4 = cfg.bind_address && inet_pton(AF_INET, cfg.bind_address, &bind_ip) == 1;
         cfg.stun_server_host = s->proxy.listen_port ? NULL : stun_c;
         cfg.stun_server_port = stun_port;
         cfg.cb_state_changed = on_ice_state;
@@ -1278,10 +1382,14 @@ uint64_t bk_webrtc_create(uint8_t is_client, uint8_t use_ice,
         s->ice = juice_create(&cfg);
         free(bind_c);
         free(stun_c);
-        char desc[JUICE_MAX_SDP_STRING_LEN];
-        if (!s->ice || juice_get_local_description(s->ice, desc, sizeof(desc)) != JUICE_ERR_SUCCESS ||
-            !ice_attribute(desc, "a=ice-ufrag:", s->tcp.ufrag) ||
-            !ice_attribute(desc, "a=ice-pwd:", s->tcp.pwd)) {
+        // Reading the local description here forces libjuice into the controlling
+        // role before we know who sent the offer. Give TCP and UDP the same
+        // credentials without choosing a role. Base64 of whole triples has no padding.
+        unsigned char random[6 + 18];
+        if (!s->ice || RAND_bytes(random, sizeof(random)) != 1 ||
+            EVP_EncodeBlock((unsigned char *)s->tcp.ufrag, random, 6) != 8 ||
+            EVP_EncodeBlock((unsigned char *)s->tcp.pwd, random + 6, 18) != 24 ||
+            juice_set_local_ice_attributes(s->ice, s->tcp.ufrag, s->tcp.pwd) != JUICE_ERR_SUCCESS) {
             if (s->ice) juice_destroy(s->ice);
             SSL_free(s->ssl);
             SSL_CTX_free(s->ssl_ctx);
@@ -1357,6 +1465,8 @@ int32_t bk_webrtc_add_turn(uint64_t handle,
     srv.port = port;
     srv.username = user;
     srv.password = pass;
+    // A relay can reach a different address family than the bound socket.
+    s->direct_ipv4 = 0;
     int rc = juice_add_turn_server(s->ice, &srv);
     free(host);
     free(user);
@@ -1559,15 +1669,22 @@ static void poll_listener_locked(bk_webrtc_session *s) {
             disconnect_tcp_locked(s);
             return;
         }
+        s->early_hello.len = 0;
         s->ice_tcp_active = 1;
         if (!send_binding_success_locked(s, s->tcp.transaction)) disconnect_tcp_locked(s);
     }
 }
 
 int32_t bk_webrtc_enable_sctp(uint64_t handle, uint16_t local_port, uint16_t remote_port) {
-    bk_webrtc_session *s = lookup_session(handle);
-    if (!s || !g_usrsctp_ok) return 0;
+    bk_webrtc_session *s = acquire_session(handle);
+    if (!s) return 0;
     pthread_mutex_lock(&s->mu);
+    if (!s->in_use) {
+        pthread_mutex_unlock(&s->mu);
+        release_session(s);
+        return 0;
+    }
+    pthread_once(&g_sctp_once, bk_sctp_init);
     s->sctp_enabled = 1;
     s->sctp_local_port = local_port ? local_port : 5000;
     s->sctp_remote_port = remote_port ? remote_port : 5000;
@@ -1575,6 +1692,7 @@ int32_t bk_webrtc_enable_sctp(uint64_t handle, uint16_t local_port, uint16_t rem
         start_sctp_locked(s);
     }
     pthread_mutex_unlock(&s->mu);
+    release_session(s);
     return 1;
 }
 
@@ -1610,6 +1728,9 @@ int32_t bk_webrtc_poll_transport(uint64_t handle) {
     if (!s) return 0;
     pthread_mutex_lock(&s->mu);
 
+    // The host services both media queues this turn, subject to its budgets.
+    s->inbound_rtp.pending = s->inbound_rtcp.pending = 0;
+    sync_wake_locked(s);
     poll_listener_locked(s);
     if (s->ice_tcp_active && !flush_tcp_locked(s)) disconnect_tcp_locked(s);
     if (s->ice_tcp_active) {
@@ -1683,6 +1804,11 @@ void bk_webrtc_destroy(uint64_t handle) {
 
     pthread_mutex_lock(&s->mu);
     s->in_use = 0;
+    if (s->wake[0] >= 0) {
+        close(s->wake[1]);
+        close(s->wake[0]);
+        s->wake[0] = -1;
+    }
     unregister_tcp_locked(s);
     if (s->sctp_sock) {
         usrsctp_close(s->sctp_sock);
@@ -1791,13 +1917,23 @@ int32_t bk_webrtc_ice_set_remote_sdp(uint64_t handle, const uint8_t *sdp_ptr, si
     return rc == JUICE_ERR_SUCCESS ? 1 : 0;
 }
 
+// libjuice allocates a paced check even for a peer the bound socket cannot reach.
+static int ipv6_udp_candidate(const char *cand) {
+    char transport[5], address[47];
+    struct in6_addr ip;
+    return sscanf(cand, "a=candidate:%*s %*s %4s %*s %46s", transport, address) == 2 &&
+           !strcasecmp(transport, "udp") && inet_pton(AF_INET6, address, &ip) == 1 &&
+           !IN6_IS_ADDR_V4MAPPED(&ip);
+}
+
 int32_t bk_webrtc_ice_add_remote_candidate(uint64_t handle, const uint8_t *cand_ptr, size_t cand_len) {
     bk_webrtc_session *s = lookup_session(handle);
     if (!s || !s->ice) return 0;
     if (s->proxy.listen_port) return cand_ptr && cand_len;
     char *cand = dup_cstr(cand_ptr, cand_len);
     if (!cand) return 0;
-    int rc = juice_add_remote_candidate(s->ice, cand);
+    int rc = s->direct_ipv4 && ipv6_udp_candidate(cand)
+                 ? JUICE_ERR_IGNORED : juice_add_remote_candidate(s->ice, cand);
     free(cand);
     return rc == JUICE_ERR_SUCCESS ? 1 : 0;
 }
@@ -1837,6 +1973,16 @@ int32_t bk_webrtc_ice_tcp_active(uint64_t handle) {
     int active = s->ice_tcp_active ? 1 : 0;
     pthread_mutex_unlock(&s->mu);
     return active;
+}
+
+int32_t bk_webrtc_tcp_poll_fd(uint64_t handle) {
+    bk_webrtc_session *s = lookup_session(handle);
+    if (!s) return -1;
+    pthread_mutex_lock(&s->mu);
+    // During setup a UDP callback can still replace the TCP route.
+    int fd = s->ice_tcp_active && s->dtls_ready ? s->tcp.fd : -1;
+    pthread_mutex_unlock(&s->mu);
+    return fd;
 }
 
 int32_t bk_webrtc_dtls_step(uint64_t handle) {
@@ -1892,6 +2038,8 @@ int32_t bk_webrtc_recv_rtp(uint64_t handle, uint8_t *out_ptr, size_t out_len) {
     if (!s || !out_ptr) return 0;
     pthread_mutex_lock(&s->mu);
     int32_t n = queue_pop(&s->inbound_rtp, out_ptr, out_len);
+    s->inbound_rtp.pending = 0;
+    sync_wake_locked(s);
     pthread_mutex_unlock(&s->mu);
     return n;
 }
@@ -1922,6 +2070,8 @@ int32_t bk_webrtc_recv_rtcp(uint64_t handle, uint8_t *out_ptr, size_t out_len) {
     if (!s || !out_ptr) return 0;
     pthread_mutex_lock(&s->mu);
     int32_t n = queue_pop(&s->inbound_rtcp, out_ptr, out_len);
+    s->inbound_rtcp.pending = 0;
+    sync_wake_locked(s);
     pthread_mutex_unlock(&s->mu);
     return n;
 }
@@ -1968,6 +2118,7 @@ int32_t bk_webrtc_recv_dc(uint64_t handle, uint8_t *out_ptr, size_t out_len, uin
     if (!s || !out_ptr) return 0;
     pthread_mutex_lock(&s->mu);
     int32_t n = dc_queue_pop(&s->inbound_dc, out_ptr, out_len, out_reliable);
+    sync_wake_locked(s);
     pthread_mutex_unlock(&s->mu);
     return n;
 }

@@ -82,6 +82,13 @@ pub fn DispatchRegistry.list_dispatches(registry: DispatchRegistry, tenant_id: s
     [offer.job.clone() for offer in tenant.offers.values_view() if offer.job.room_name == room_name]
 }
 
+// The pump checks every held job on each pass, even when no packets arrived.
+fn DispatchRegistry.has_dispatch_in_room(registry: DispatchRegistry, tenant_id: str, room_name: str, dispatch_id: str) -> bool {
+    let .Some(tenant) = registry.tenants.get_view(tenant_id) else { return false }
+    let .Some(offer) = tenant.offers.get_view(dispatch_id) else { return false }
+    offer.job.room_name == room_name
+}
+
 pub fn DispatchRegistry.delete_dispatch(mut registry: DispatchRegistry, tenant_id: str, dispatch_id: str) -> bool {
     let .Some(i) = registry.tenants.index_of_opt(tenant_id) else { return false }
     let tenants = registry.tenants.values_view_mut()

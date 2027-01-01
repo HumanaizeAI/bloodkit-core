@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	lksdk "github.com/livekit/server-sdk-go/v2"
@@ -31,8 +32,41 @@ type dataEvent struct {
 	at   time.Time
 }
 
-func receiveData(ctx context.Context, callback *lksdk.RoomCallback, peer, topic string) <-chan dataEvent {
+// Each direction has one packet per round trip, then three for cancellation:
+// hold, cancel, request on one side and cancelAck, stale ACK, fresh ACK on the other.
+type dataSequence struct {
+	topic    string
+	heldID   uint64
+	received atomic.Uint64
+}
+
+func (s *dataSequence) check(event dataEvent) error {
+	n := s.received.Add(1)
+	id := n
+	req, reply := request, ack
+	switch {
+	case n == s.heldID:
+		req, reply = hold, cancelAck
+	case n == s.heldID+1:
+		req, id = cancel, s.heldID
+	case n == s.heldID+2:
+		id = s.heldID + 1
+	case n > s.heldID+2:
+		return fmt.Errorf("%s: unexpected extra packet %d", s.topic, n)
+	}
+	want := req
+	if s.topic == ackTopic {
+		want = reply
+	}
+	if event.kind != want || event.id != id {
+		return fmt.Errorf("%s packet %d: got kind %d id %d, want kind %d id %d", s.topic, n, event.kind, event.id, want, id)
+	}
+	return nil
+}
+
+func receiveData(ctx context.Context, stop context.CancelCauseFunc, callback *lksdk.RoomCallback, peer, topic string, heldID uint64) <-chan dataEvent {
 	inbox := make(chan dataEvent, 8)
+	sequence := dataSequence{topic: topic, heldID: heldID}
 	callback.OnDataPacket = func(packet lksdk.DataPacket, params lksdk.DataReceiveParams) {
 		at := time.Now()
 		user, ok := packet.(*lksdk.UserDataPacket)
@@ -40,6 +74,10 @@ func receiveData(ctx context.Context, callback *lksdk.RoomCallback, peer, topic 
 			return
 		}
 		event := dataEvent{eventKind(user.Payload[0]), binary.BigEndian.Uint64(user.Payload[1:]), at}
+		if err := sequence.check(event); err != nil {
+			stop(err)
+			return
+		}
 		select {
 		case inbox <- event:
 		case <-ctx.Done():

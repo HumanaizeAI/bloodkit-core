@@ -33,7 +33,11 @@ FIXTURES = {
 # RFC 6455 section 4.2.2 fixes this public WebSocket handshake GUID.
 WS_GUID = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 SENSITIVE = re.compile(
-    rb"/(?:Users|home)/[A-Za-z0-9_.-]+/|[a-z0-9-]+\.(?:railway\.app|railway\.internal)"
+    rb"/(?:Users|home)/[\w.-]+/"
+    # At a path boundary, also catch standalone homes and names with spaces
+    # or Unicode (escaped by json.dumps in benchmark output).
+    rb"|(?<![\w.-])/(?:Users|home)/(?:[\w.\x80-\xff-]|\\u[0-9a-f]{4})"
+    rb"|[a-z0-9-]+\.(?:railway\.app|railway\.internal)"
     rb"|\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b"
     rb"|\b[\w.+-]+@(?:gmail|googlemail|outlook|icloud)\.com\b",
     re.I,

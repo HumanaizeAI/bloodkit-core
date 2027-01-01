@@ -3,6 +3,7 @@
 
 import argparse
 import hashlib
+import http.client
 import importlib.util
 import json
 import os
@@ -68,24 +69,42 @@ def run_probe(command, env, pid, sample):
     return probe.returncode, stdout, stderr, rows, client_cpu
 
 
-def trial(binary, kind, probe, workload, red, sample):
+def trial(binary, kind, probe, workload, red, sample, tcp_only=False):
+    try:
+        return _trial(binary, kind, probe, workload, red, sample, tcp_only)
+    except (OSError, RuntimeError, subprocess.SubprocessError, http.client.HTTPException, ValueError):
+        return {"valid": False, "error": "trial failed"}
+
+
+def _trial(binary, kind, probe, workload, red, sample, tcp_only):
     samples, warmup, interval = WORKLOADS[workload]
     key, secret = "bench" + secrets.token_hex(8), secrets.token_hex(32)
     with tempfile.TemporaryDirectory(prefix="bk-media-") as scratch:
         config = Path(scratch) / "server.conf"
-        port = control.free_port(socket.SOCK_STREAM)
-        control.write_config(config, kind, port, key, secret)
+        # Keep the signaling port reserved while choosing a distinct RTC port.
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as http:
+            http.bind((control.HOST, 0))
+            port = http.getsockname()[1]
+            tcp_port = control.free_port(socket.SOCK_STREAM) if tcp_only else 0
+        control.write_config(config, kind, port, key, secret, tcp_port=tcp_port)
         env = {
             "PATH": os.defpath,
             "HOME": scratch,
             "TMPDIR": scratch,
             "GOMAXPROCS": "2",
         }
+        server_env = env.copy()
+        if tcp_only and kind == "native":
+            server_env.update(
+                BLOODKIT_TCP_LISTEN_PORT=str(tcp_port),
+                BLOODKIT_TCP_PUBLIC_PORT=str(tcp_port),
+                BLOODKIT_TCP_PUBLIC_IP=control.HOST,
+            )
         sandbox = [control.SANDBOX, "-p", control.PROFILE]
         server = subprocess.Popen(
             [*sandbox, str(binary), "--config", str(config)],
             cwd=scratch,
-            env=env,
+            env=server_env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -97,10 +116,11 @@ def trial(binary, kind, probe, workload, red, sample):
             time.sleep(1)
             cpu, rss_idle = sample(server.pid)
             idle = (cpu - idle_cpu) / 1e6 / (time.monotonic() - idle_start)
-            code, stdout, stderr, rows, client_cpu = run_probe(
+            code, stdout, _, rows, client_cpu = run_probe(
                 [
                     *sandbox,
                     str(probe),
+                    *(["--expect-tcp-port", str(tcp_port)] if tcp_only else []),
                     *(["--red"] if red else []),
                     *("--url", f"ws://127.0.0.1:{port}", "--samples", str(samples)),
                     *("--warmup", str(warmup), "--interval", f"{interval}ms"),
@@ -116,7 +136,7 @@ def trial(binary, kind, probe, workload, red, sample):
                     alive = control.exchange(port, "GET", "/")[0] == 200
                 except OSError:
                     alive = False
-                return {"valid": False, "error": stderr[-200:], "server_healthy": alive}
+                return {"valid": False, "error": "probe failed", "server_healthy": alive}
         finally:
             server.terminate()
             try:
@@ -125,19 +145,41 @@ def trial(binary, kind, probe, workload, red, sample):
                 server.kill()
                 server.wait()
 
-    report = json.loads(stdout)
-    rtt = report["data_rtt"]
+    try:
+        report = json.loads(stdout)
+        rtt, cancel = report["data_rtt"], report["cancel"]
+        total = report["audio_packets_received"]
+        during = report["audio_packets_during_samples"]
+        frame_ms = report["audio_frame_duration_ms"]
+        counts = (report["schema_version"], report["gomaxprocs"], rtt["samples"],
+                  rtt["warmup_samples"], cancel["stale_acks_ignored"])
+        times = (report["publisher_join_ms"], report["subscriber_join_ms"],
+                 report["publish_to_first_audio_rtp_ms"], cancel["ack_rtt_ms"],
+                 rtt["p50_ms"], rtt["p95_ms"], rtt["interval_ms"], frame_ms)
+    except (KeyError, TypeError, ValueError, RecursionError):
+        return {"valid": False, "error": "invalid probe report"}
     if (
-        rtt["samples"] != samples
-        or report["cancel"]["stale_acks_ignored"] != 1
-        or report["audio_packets_received"] < 1
+        any(type(n) is not int for n in (*counts, total, during))
+        or counts != (1, 2, samples, warmup, 1)
+        or any(type(t) not in (int, float) or not 0 <= t <= 60_000 for t in times)
+        or rtt["p50_ms"] > rtt["p95_ms"]
+        or rtt["interval_ms"] != interval or frame_ms != 20
+        or not 0 <= during < total < 2**64  # first packet precedes warmup
     ):
-        return {"valid": False, "error": "probe report is incomplete"}
+        return {"valid": False, "error": "invalid probe report"}
+    # Require 80% of the 20 ms frames due over scheduled pauses alone.
+    # The final sample has no pause. Startup has no scheduled pauses.
+    window_ms = (samples - 1) * interval
+    if during * frame_ms < 0.8 * window_ms or total * frame_ms < 0.8 * (window_ms + warmup * interval):
+        return {"valid": False, "error": "insufficient audio"}
     result = {
         "valid": True,
         "publisher_join_ms": report["publisher_join_ms"],
         "subscriber_join_ms": report["subscriber_join_ms"],
         "first_audio_ms": report["publish_to_first_audio_rtp_ms"],
+        # Add within a trial. The median of a sum need not be the sum of medians.
+        "join_and_publish_ms": (report["publisher_join_ms"] + report["subscriber_join_ms"]
+                                + report["publish_to_first_audio_rtp_ms"]),
         "data_p50_ms": rtt["p50_ms"],
         "data_p95_ms": rtt["p95_ms"],
         "server_idle_cpu_ms_per_s": idle,
@@ -148,16 +190,33 @@ def trial(binary, kind, probe, workload, red, sample):
         "rss_max_sample_mib": max(row[2] for row in rows) / MIB,
     }
     if workload != "startup":
+        try:
+            audio = report["audio_playback"]
+            p50, p95, p99 = (audio[f"transit_p{p}_ms"] for p in (50, 95, 99))
+            gap95, silence = audio["gap_percentiles_ms"]["p95"], audio["max_silence_ms"]
+            matched, gaps, late = audio["transit_samples"], audio["gaps"], audio["gaps_over_40_ms"]
+        except (KeyError, TypeError):
+            return {"valid": False, "error": "missing audio measurements"}
+        if (any(type(n) is not int for n in (matched, gaps, late))
+                or matched != during or gaps != during - 1 or not 0 <= late <= gaps
+                or any(type(t) not in (int, float) or not 0 <= t <= 60_000
+                       for t in (p50, p95, p99, gap95, silence))
+                or not 0 <= p50 <= p95 <= p99 or gap95 > silence):
+            return {"valid": False, "error": "incomplete audio measurements"}
+        result.update(audio_transit_p50_ms=p50, audio_transit_p95_ms=p95, audio_transit_p99_ms=p99,
+                      arrival_gap_p95_ms=gap95, max_silence_ms=silence, gaps_over_40_ms=late)
         # The measured phase ends just before exit. This length is a low estimate
         # because the mean round trip exceeds p50. Take the last 80% of it, ending
         # 100 ms early, to leave out the joins and the teardown.
         phase = samples * (interval + rtt["p50_ms"]) / 1e3
         end = usage_at(rows, rows[-1][0] - 0.1)
         begin = usage_at(rows, end[0] - 0.8 * phase)
+        if end[0] <= begin[0]:
+            return {"valid": False, "error": "insufficient CPU samples"}
         result["server_steady_cpu_ms_per_s"] = (
             (end[1] - begin[1]) / 1e6 / (end[0] - begin[0])
         )
-        result["audio_packets_during_samples"] = report["audio_packets_during_samples"]
+        result["audio_packets_during_samples"] = during
     return {k: round(v, 3) if isinstance(v, float) else v for k, v in result.items()}
 
 
@@ -184,8 +243,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--livekit", type=Path, default=dist / "livekit-server")
     parser.add_argument("--native", type=Path, default=ROOT / "dist/bloodkit-host")
-    parser.add_argument("--probe", type=Path, default=dist / "probe")
+    parser.add_argument("--probe", type=Path, help="default: dist/probe, or dist/probe-tcp with --tcp-only")
     parser.add_argument("--workload", choices=WORKLOADS, default="voice")
+    parser.add_argument("--tcp-only", action="store_true", help="require shared ICE-TCP on both servers")
     parser.add_argument("--red", action="store_true", help="publish RED, receive Opus")
     parser.add_argument(
         "--trials",
@@ -196,6 +256,7 @@ def main():
         help="attempts per server, failures included",
     )
     args = parser.parse_args()
+    args.probe = args.probe or dist / ("probe-tcp" if args.tcp_only else "probe")
     if platform.system() != "Darwin" or not os.access(control.SANDBOX, os.X_OK):
         parser.error("macOS and sandbox-exec are required for loopback isolation")
     binaries = {
@@ -222,6 +283,7 @@ def main():
                     args.workload,
                     args.red,
                     sample,
+                    args.tcp_only,
                 )
             )
     summary = {name: summarize(rows) for name, rows in trials.items()}
@@ -229,6 +291,7 @@ def main():
         json.dumps(
             {
                 "workload": args.workload,
+                "tcp_only": args.tcp_only,
                 "red": args.red,
                 "platform": platform.platform(),
                 "logical_cpus": os.cpu_count(),

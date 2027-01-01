@@ -23,6 +23,17 @@ class NativeLintTests(unittest.TestCase):
 
     def test_original_failures(self):
         cases = [
+            ('BK019', 'data.len() > MAX_DATA_MESSAGE { return !reliable }', 'false { return false }'),
+            ('BK020', 'pthread_once(&g_sctp_once, bk_sctp_init);', ''),
+            ('BK021', 'parse_negotiated_rtp(', 'parse_rtp_with_ext_id('),
+            ('BK022', 'NativeWebRtc.tcp_poll_fd(ps.handle)', '-1'),
+            ('BK022', 'NativeWebRtc.tcp_poll_fd(ss.handle)', '-1'),
+            ('BK025', 's->ice = juice_create(&cfg);',
+             's->ice = juice_create(&cfg); juice_get_local_description(s->ice, buf, size);'),
+            ('BK022', 'if fd >= 0 {', 'if false {'),
+            ('BK023', 'if (waiting_for_client_route(s)) return 1;', ''),
+            ('BK023', '!s->dtls_ready && waiting_for_client_route(s)', '0'),
+            ('BK024', 'BIO_set_callback_ex(s->wbio, keep_dtls_datagrams);', ''),
             ('BK001', '!c.proto_mode || ', ''),
             ('BK002', '!room.participants.contains(c.identity) || ', ''),
             ('BK003', 'published_tracks.is_empty()', 'closed'),

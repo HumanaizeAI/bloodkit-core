@@ -253,6 +253,14 @@ fn standalone_host(cfg: HostConfigJson) -> Option<BloodKitHost> {
     .Some(host)
 }
 
+// Only the standalone host can wait indefinitely for the listener. Embedded
+// workers may need to deliver replies even when there are no sockets ready.
+fn standalone_poll_timeout_ms(d: BloodKitDaemon) -> i32 {
+    if !d.conns.is_empty() || !d.draining.is_empty() { return 2 }
+    let slots = d.host.rooms.room_slots()
+    if slots.0 == 0 { -1 } else { 2 }
+}
+
 pub fn main() fails { std.sys.IoError, std.Malformed } {
     provide { std.sys.Host } {
         provide { std.os.Libc } {
@@ -320,7 +328,8 @@ pub fn main() fails { std.sys.IoError, std.Malformed } {
                         }
                         let daemon = BloodKitDaemon.new(host, listen_fd, bound_port)
                         while max_reqs == 0 || daemon.completed_http < max_reqs {
-                            daemon.step(2)
+                            let timeout_ms = standalone_poll_timeout_ms(daemon)
+                            daemon.step(timeout_ms)
                         }
                         daemon.close_all()
                         NativeNet.close(listen_fd)

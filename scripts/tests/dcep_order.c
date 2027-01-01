@@ -98,6 +98,26 @@ int main(void) {
     expect_send(s, 0, 5, 1);
     finish(s);
 
+    // The DTLS client's first stream is zero, also the unused channel's initial SID.
+    s = connected(1);
+    open_channel(s, "_lossy", 0);
+    receive(s, 0, BK_PPID_DCEP, ACK, sizeof(ACK));
+    assert(bk_webrtc_dc_state(s->handle) == (1 | 4));
+    assert(bk_webrtc_send_dc(s->handle, DATA, sizeof(DATA), 1) == 0);
+    expect_send(s, 0, 0, 1);
+    receive(s, 0, BK_PPID_BINARY, DATA, sizeof(DATA));
+    uint8_t out[sizeof(DATA)], reliable = 1;
+    assert(bk_webrtc_recv_dc(s->handle, out, sizeof(out), &reliable) == sizeof(DATA));
+    assert(!reliable && !memcmp(out, DATA, sizeof(DATA)));
+    finish(s);
+
+    s = connected(1);
+    open_channel(s, "_reliable", 1);
+    receive(s, 0, BK_PPID_DCEP, ACK, sizeof(ACK));
+    assert(bk_webrtc_dc_state(s->handle) == (1 | 2));
+    expect_send(s, 1, 0, 0);
+    finish(s);
+
     // Any other message on the stream also proves the peer handled the OPEN.
     s = connected(1);
     open_channel(s, "_lossy", 0);

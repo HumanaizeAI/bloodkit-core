@@ -18,7 +18,7 @@ Built by [Humanaize Labs](https://humanaizelabs.com/) in Blood and C. **Experime
 
 [Watch the launch film with sound · 24 seconds, 1080p](https://github.com/HumanaizeAI/bloodkit-core/releases/download/v0.1.0-alpha.1/BloodKit-Core.mp4) · [Read the figures shown in the film](benchmarks/README.md#launch-film)
 
-The film uses earlier builds. The measurements below come from this release against stock LiveKit Server 1.14.1.
+The film uses earlier builds. The tables below compare the current code with stock LiveKit Server 1.14.1.
 
 ## What fits in one process
 
@@ -38,24 +38,30 @@ docker run --rm --network none bloodkit-core --smoke
 
 The smoke test negotiates a local connection, verifies the DTLS fingerprint and forwards ten protected audio packets. No microphone or cloud account is needed. See the [host guide](runtime/README.md) to start a listener, build from source or connect a benchmark client.
 
-## Where it saves resources, and where it takes longer
+## How quickly does audio arrive?
 
-On one Apple Silicon Mac, the median maximum memory sample during a two-peer call fell from **56.30 to 16.08 MiB**. The first audio packet took **181 ms longer** to arrive. Use that tradeoff to decide which experiment to try next.
+Two clients joined a fresh room on the same Mac. One published synthetic Opus audio while the other echoed reliable messages. Each column shows the median across calls. The final column counts paired trials where BloodKit measured lower.
 
-| Local measurement | LiveKit 1.14.1 | BloodKit Core | Change |
+| Local measurement | BloodKit Core | LiveKit 1.14.1 | BloodKit lower |
 |---|---:|---:|---:|
-| Idle resident memory | 44.48 MiB | 8.30 MiB | 81% lower |
-| Highest sampled call memory | 56.30 MiB | 16.08 MiB | 71% lower |
-| Steady call CPU time per second | 14.71 ms | 14.02 ms | 5% lower |
-| Idle CPU time per second | 0.10 ms | 4.26 ms | 4.16 ms more |
-| Publish to first audio packet | 181 ms | 362 ms | 181 ms slower |
-| Reliable data round trip, p95 | 1.52 ms | 4.94 ms | 3.42 ms slower |
-| Room API CPU time per 400 requests | 102.21 ms | 9.98 ms | 90% lower |
-| Room API latency, p95 | 351 µs | 151 µs | 57% lower |
+| TCP voice · two joins and first audio (ms) | 469.552 | 2,072.743 | 7/7 |
+| TCP voice · publish to first audio (ms) | 41.903 | 42.463 | 6/7 |
+| TCP voice · audio packet transit p95 (ms) | 0.489 | 0.770 | 7/7 |
+| TCP voice · message round trip p95 (ms) | 1.427 | 2.000 | 6/7 |
+| TCP voice · peak sampled RSS (MiB) | 16.250 | 56.266 | 7/7 |
+| TCP voice · steady CPU (ms/s) | 29.712 | 25.510 | 3/7 |
+| TCP sustained · message round trip p95 (ms) | 0.940 | 0.976 | 4/8 |
+| UDP sustained · two joins and first audio (ms) | 68.299 | 210.001 | 7/7 |
+| UDP sustained · message round trip p95 (ms) | 1.087 | 1.160 | 5/7 |
+| UDP sustained · audio packet transit p95 (ms) | 0.433 | 0.489 | 4/7 |
+| Room API · CPU per 400 requests (ms) | 10.075 | 107.393 | 5/5 |
+| Room API · request p95 (ms) | 0.143 | 0.385 | 5/5 |
 
-Both servers passed **7/7 voice calls, 3/3 RED startup checks and 2,000/2,000 timed room requests**. These are local medians. The workloads measure different things. The room API CPU reduction applies only to room operations. Call capacity, carrier networks and monthly hosting costs were outside this test.
+In the first series both servers completed 28 calls, including six redundant audio startup tests, and 2,000 timed room requests. Most of the TCP startup difference came from joining the room. After publication, median first audio was within a millisecond of LiveKit. BloodKit's message p95 was below 0.99 ms in 5 of 8 sustained TCP messaging calls and 3 of 12 TCP voice calls, including five follow-up calls per server. Scheduler delays and audio gaps remain visible in the individual runs.
 
-[Reproduce the comparison](benchmarks/README.md) · [Download every trial as JSON](benchmarks/results.json)
+Use these results for local comparisons. Wide-area latency, production capacity and hosting bills require separate measurements.
+
+[Reproduce the comparison](benchmarks/README.md) · [Download all trials](benchmarks/transport.json) · [First alpha results](benchmarks/results.json)
 
 ## Is it a fit?
 

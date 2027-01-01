@@ -87,6 +87,9 @@ priv fn ks_connect_publisher(mut d: BloodKitDaemon, idx: u64) -> Option<WebRtcSe
     if (server.dc_state() & 3) != 3 || (peer.dc_state() & 3) != 3 { return .None }
     if d.conns[idx].pub_rtc is .Some(old) { old.close() }
     d.conns[idx].pub_rtc = .Some(server)
+    // Memory transports skip SDP. Bind the codecs offered by these fixtures.
+    d.conns[idx].pub_opus_pt = opus_payload_type()
+    d.conns[idx].pub_red_pt = red_payload_type()
     .Some(peer)
 }
 

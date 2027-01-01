@@ -16,10 +16,18 @@ pub fn parse_rtp(raw: [u8]) -> Option<RtpFrame> {
 // Parse using the negotiated playout-delay extmap id. CSRCs, other extensions
 // and padding are skipped. Only the Opus and RED payload types are accepted.
 pub fn parse_rtp_with_ext_id(raw: [u8], playout_ext_id: u8) -> Option<RtpFrame> {
+    parse_negotiated_rtp(raw, playout_ext_id, opus_payload_type(), red_payload_type())
+}
+
+// Zero disables a codec. Normalize the wire PT for the forwarder only after matching it.
+fn parse_negotiated_rtp(raw: [u8], playout_ext_id: u8, opus_pt: u8, red_pt: u8) -> Option<RtpFrame> {
     if raw.len() < 12 || raw[0] / 64 != 2 { return .None }
-    let payload_type = raw[1] & 127
-    if payload_type != opus_payload_type() && payload_type != red_payload_type() { return .None }
-    let codec: AudioCodec = if payload_type == red_payload_type() { .Red } else { .Opus }
+    let pt = raw[1] & 127
+    // PTs 64..95 overlap RTCP when marked (RFC 5761).
+    if pt == 0 || (pt >= 64 && pt <= 95) || opus_pt == red_pt { return .None }
+    if pt != opus_pt && pt != red_pt { return .None }
+    let codec: AudioCodec = if pt == red_pt { .Red } else { .Opus }
+    let payload_type = if codec == .Red { red_payload_type() } else { opus_payload_type() }
 
     let start = 12 + (raw[0] & 15).to_u64() * 4
     if raw.len() < start { return .None }
@@ -60,6 +68,26 @@ pub fn parse_rtp_with_ext_id(raw: [u8], playout_ext_id: u8) -> Option<RtpFrame> 
         playout_delay_min_ms: low,
         playout_delay_max_ms: high,
     })
+}
+
+// The publisher negotiated a single Opus PT inside RED. Validate every
+// RFC 2198 header, including blocks the forwarder won't need for recovery.
+priv fn normalize_red_opus(mut frame: RtpFrame, opus_pt: u8) -> bool {
+    if frame.codec != .Red { return true }
+    let .Ok(primary) = bloodkit.parse_primary(frame.payload) else { return false }
+    if opus_pt == 0 || primary.payload_type != opus_pt || primary.start == frame.payload.len() {
+        return false
+    }
+    for i in 0..primary.redundant_blocks {
+        if (frame.payload[i * 4] & 127) != opus_pt { return false }
+    }
+    if opus_pt != opus_payload_type() {
+        for i in 0..primary.redundant_blocks {
+            frame.payload[i * 4] = 128u8 | opus_payload_type()
+        }
+        frame.payload[primary.redundant_blocks * 4] = opus_payload_type()
+    }
+    true
 }
 
 // Serialize one frame. Extension id 0 means "not negotiated" and omits the

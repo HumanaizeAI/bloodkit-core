@@ -104,9 +104,10 @@ def bearer_token(key, secret):
     return "Bearer " + b".".join((parts, base64url(signature))).decode()
 
 
-def write_config(path, server, port, key, secret):
+def write_config(path, server, port, key, secret, *, tcp_port=0):
     if server == "livekit":
-        udp = free_port(socket.SOCK_DGRAM)
+        udp = 0 if tcp_port else free_port(socket.SOCK_DGRAM)
+        force_tcp = "\n  force_tcp: true" if tcp_port else ""
         config = f"""port: {port}
 bind_addresses: [{HOST}]
 logging:
@@ -115,11 +116,11 @@ rtc:
   node_ip: {HOST}
   use_external_ip: false
   enable_loopback_candidate: true
-  tcp_port: 0
+  tcp_port: {tcp_port}{force_tcp}
   udp_port: {udp}
   ips:
     includes: [{HOST}/32]
-  stun_servers: [{HOST}:{udp}]
+  stun_servers: [{HOST}:{tcp_port or udp}]
 keys:
   {key}: "{secret}"
 """
@@ -374,8 +375,10 @@ def main():
     key, secret = "bench" + secrets.token_hex(8), secrets.token_hex(32)
     auth = bearer_token(key, secret)
     trials = {name: [] for name in binaries}
-    for _ in range(args.trials):
-        for name, binary in binaries.items():
+    for i in range(args.trials):
+        # Alternate first position, as in the two-peer benchmark.
+        for name in ("livekit", "native") if i % 2 == 0 else ("native", "livekit"):
+            binary = binaries[name]
             try:
                 result = run(binary, name, args.cycles, sample, key, secret, auth)
             except (OSError, RuntimeError) as error:

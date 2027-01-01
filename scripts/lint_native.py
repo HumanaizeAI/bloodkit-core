@@ -54,6 +54,39 @@ def lint(sources):
             or 'constMAX_DATA_MESSAGE:u64=16_384' not in ''.join(clean[DELIVERY].split())):
         yield SDP, 1, 'BK014', 'Match both SDP message limits to the native data queue'
 
+    line, deliver = function(clean[HOST], 'deliver_data')
+    if 'ifdata.len()>MAX_DATA_MESSAGE{return!reliable}' not in deliver.partition('queue.push(')[0]:
+        yield HOST, line, 'BK019', 'Reject oversized encoded data before it can block every subsequent send'
+
+    enable = clean[WEBRTC].partition('int32_t bk_webrtc_enable_sctp(')[2].partition('\n}')[0]
+    if 'pthread_once(&g_sctp_once,bk_sctp_init);' not in ''.join(enable.split()).partition('s->sctp_enabled=1;')[0]:
+        yield WEBRTC, 1, 'BK020', 'Initialize SCTP once before exposing an enabled channel'
+
+    line, pump = function(clean[HOST], 'pump_webrtc_and_agents')
+    if 'parse_negotiated_rtp(' not in pump.partition('observe_rtp(')[0]:
+        yield HOST, line, 'BK021', 'Match incoming RTP against negotiated payload types before tracking packets'
+
+    line, step = function(clean[HOST], r'BloodKitDaemon\.step_with_replies')
+    before, poll, _ = step.partition('NativeNet.poll_fds(')
+    for peer in ('ps', 'ss'):
+        if not poll or (f'letfd=NativeWebRtc.tcp_poll_fd({peer}.handle)'
+                        'iffd>=0{fds.push(fd)interest.push(NET_READ)}' not in before):
+            yield HOST, line, 'BK022', 'Poll both TCP peers for media and acknowledgements before waiting'
+            break
+
+    create = clean[WEBRTC].partition('uint64_t bk_webrtc_create(')[2].partition('\n}')[0]
+    if not create or re.search(r'\bjuice_get_local_description\s*\(\s*s->ice\b', create):
+        yield WEBRTC, 1, 'BK025', 'Let the first offer determine the ICE role before reading the local SDP'
+
+    transport = ''.join(clean[WEBRTC].split())
+    drive = transport.partition('staticint32_tdrive_dtls_locked(')[2]
+    if ('if(waiting_for_client_route(s))return1;' not in drive.partition('SSL_do_handshake(')[0]
+            or 'if(!s->dtls_ready&&waiting_for_client_route(s))return0;' not in transport):
+        yield WEBRTC, 1, 'BK023', 'Wait for the client route before starting DTLS or buffering records'
+
+    if 'BIO_set_callback_ex(s->wbio,keep_dtls_datagrams);' not in transport:
+        yield WEBRTC, 1, 'BK024', 'Keep outbound DTLS datagram boundaries on the memory BIO'
+
     for fn in ('flush_tcp_locked', 'send_wire_locked'):
         body = clean[WEBRTC].partition('static int ' + fn + '(')[2].partition('\n}')[0]
         if not body or re.search(r'\b(poll|write_all_fd)\s*\(', body):
